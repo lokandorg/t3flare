@@ -154,4 +154,64 @@ describe("worktree provisioning & carry-home scripts", { timeout: 30_000 }, () =
     expect(git(project, "rev-parse checked")).not.toBe(checked);
     expect(git(project, "for-each-ref refs/t3flare/carry")).toBe("");
   });
+
+  it("bundles detached commit SHAs, extraRefs, and carryBranches without leaving temporary refs or checking out when noCheckout is set", () => {
+    const { remote, project } = remoteAndProject();
+    const unpushed = commit(project, "b", "b");
+    const extra = commit(project, "snap", "snapshot");
+    git(project, `update-ref refs/t3code/handoff/h1/snapshot ${extra}`);
+    git(project, `reset --hard ${unpushed}`);
+    git(project, "checkout -q -b t3code/moved/1-sub");
+    const subCommit = commit(project, "sub", "subagent");
+    git(project, `checkout -q main`);
+
+    const worktree = path.join(dir, "worktree-detached");
+    const cloned = sh(
+      dir,
+      worktreeCloneScript({ repo: worktree, url: remote, helper: "", name: "t3flare", email: "t3flare@x" }),
+    );
+    expect(cloned.code, cloned.stderr).toBe(0);
+    const tips = parseTips(cloned.stdout);
+
+    const bundlePath = path.join(dir, "project-tmp", "wt-detached.bundle");
+    const bundled = sh(
+      project,
+      worktreeBundleScript({
+        ref: unpushed,
+        tips,
+        bundle: bundlePath,
+        extraRefs: ["refs/t3code/handoff/h1/snapshot", "refs/heads/t3code/moved/1-sub", "refs/heads/$(evil)"],
+      }),
+    );
+    expect(bundled.code, bundled.stderr).toBe(0);
+    const answer = parseBundleAnswer(bundled.stdout);
+    expect(answer.commit).toBe(unpushed);
+    expect(answer.bundled).toBe(true);
+    expect(git(project, "for-each-ref refs/t3flare")).toBe("");
+
+    const seed = path.join(dir, "worktree-detached-seed.bundle");
+    fs.copyFileSync(bundlePath, seed);
+    const finished = sh(
+      worktree,
+      worktreeFinishScript({
+        bundle: seed,
+        ref: unpushed,
+        commit: answer.commit!,
+        config: answer.config,
+        detach: true,
+        noCheckout: true,
+        carryBranches: [
+          { branch: "t3code/moved/1-sub", commit: subCommit },
+          { branch: "$(evil)", commit: subCommit },
+        ],
+      }),
+    );
+    expect(finished.code, finished.stderr).toBe(0);
+    expect(git(worktree, "rev-parse HEAD")).toBe(unpushed);
+    expect(sh(worktree, "git symbolic-ref --quiet HEAD").code).not.toBe(0);
+    expect(git(worktree, `cat-file -t ${extra}`)).toBe("commit");
+    expect(git(worktree, "rev-parse refs/heads/t3code/moved/1-sub")).toBe(subCommit);
+    expect(fs.existsSync(path.join(worktree, "a"))).toBe(false);
+    expect(git(worktree, "for-each-ref refs/t3flare")).toBe("");
+  });
 });

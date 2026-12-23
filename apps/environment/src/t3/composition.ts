@@ -103,8 +103,6 @@ import * as PeerThreadRelay from "t3/src/peer/PeerThreadRelay.ts";
 import * as LinkThreadHttp from "t3/src/peer/linkThreadHttp.ts";
 import * as RemoteDelegation from "t3/src/peer/RemoteDelegation.ts";
 import * as PeerLinkRequests from "t3/src/peer/PeerLinkRequests.ts";
-import * as HandoffGit from "t3/src/peer/handoff/HandoffGit.ts";
-import * as HandoffImport from "t3/src/peer/handoff/HandoffImport.ts";
 import * as ThreadHandoff from "t3/src/peer/handoff/ThreadHandoff.ts";
 import * as PeerLinks from "t3/src/peer/PeerLinks.ts";
 import * as PeerMcpClient from "t3/src/peer/PeerMcpClient.ts";
@@ -142,6 +140,7 @@ import { layerAcpRegistry } from "../provider/acpRegistry.ts";
 import * as DurableObjectDatabaseStorage from "./databaseStorage.ts";
 import * as DeletionWake from "./deletionWake.ts";
 import { layerDelegateBaseFetch } from "./delegateBaseFetch.ts";
+import { layerCloudHandoffGit, layerCloudHandoffImport } from "./handoffGit.ts";
 import * as ProviderTokens from "./providerTokens.ts";
 import * as RepositoryLookup from "./repositoryLookup.ts";
 import { otlpConfigFromSettings } from "./otlp.ts";
@@ -1021,8 +1020,11 @@ export const make = (options: CompositionOptions) => {
     Layer.provide(RemoteDelegation.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
     Layer.provide(PeerLinkRequests.layer),
     Layer.provide(
-      Layer.merge(ThreadHandoff.layer.pipe(Layer.provide(ProjectionStoreV2.layer)), HandoffImport.layer).pipe(
-        Layer.provideMerge(HandoffGit.layer),
+      Layer.merge(ThreadHandoff.layer.pipe(Layer.provide(ProjectionStoreV2.layer)), layerCloudHandoffImport).pipe(
+        // t3flare (U124): wakes cold project Containers for handoff git reads, stages bundles from StateStore, carries
+        // handoff snapshot/index refs and subagent branches into the Worktree Workspace's separate clone, and avoids
+        // Tombstone collisions / rollback tombstoning.
+        Layer.provideMerge(layerCloudHandoffGit),
       ),
     ),
     Layer.provide(layerPullRequestService),

@@ -1,6 +1,6 @@
 // The rules of the Environment's process router (step 2a plan, section 2), kept pure for tests: which `git` argv may
 // start a Workspace's Container, how t3's clone becomes a Workspace, and how paths cross into a Workspace.
-import { REPO_ROOT, normalize, toWorkspace } from "@t3flare/workspace-client";
+import { isFullRefName, REPO_ROOT, normalize, toWorkspace } from "@t3flare/workspace-client";
 
 /** git's global options that take a value as the next word (`git -C <dir> …`, `git -c k=v …`). */
 const GLOBAL_WITH_VALUE = new Set([
@@ -296,6 +296,7 @@ export type WorktreeCommand =
       readonly path: string;
       readonly ref: string | null;
       readonly detach: boolean;
+      readonly noCheckout: boolean;
       readonly newBranch: string | null;
     }
   | { readonly verb: "list"; readonly porcelain: boolean; readonly z: boolean }
@@ -315,6 +316,7 @@ export const worktreeCommandOf = (args: ReadonlyArray<string>): WorktreeCommand 
     case "add": {
       const words: Array<string> = [];
       let detach = false;
+      let noCheckout = false;
       let newBranch: string | null = null;
       for (let i = 0; i < tail.length; i++) {
         const arg = tail[i]!;
@@ -323,13 +325,14 @@ export const worktreeCommandOf = (args: ReadonlyArray<string>): WorktreeCommand 
           break;
         }
         if (arg === "--detach" || arg === "-d") detach = true;
+        else if (arg === "--no-checkout") noCheckout = true;
         else if (ADD_WITH_VALUE.has(arg)) {
           if (arg === "-b" || arg === "-B") newBranch = tail[i + 1] ?? null;
           i++;
         } else if (!arg.startsWith("-")) words.push(arg);
       }
       if (words.length === 0) return { verb: "unsupported", name: "add" };
-      return { verb: "add", path: words[0]!, ref: words[1] ?? null, detach, newBranch };
+      return { verb: "add", path: words[0]!, ref: words[1] ?? null, detach, noCheckout, newBranch };
     }
     case "list":
       return { verb: "list", porcelain: tail.includes("--porcelain"), z: tail.includes("-z") };
@@ -364,6 +367,78 @@ export const gitOutputCapOf = (env: Readonly<Record<string, unknown>> | undefine
   const cap = Number(value);
   return Number.isSafeInteger(cap) ? cap : undefined;
 };
+
+/**
+ * Internal router env marker for explicit foreground git workflows (such as thread handoff) whose read-only git
+ * subcommands (`rev-parse`, `config`, `ls-tree`, …) must start a stopped Container. Never forwarded into the Container:
+ * `gitEnvOf` passes on only git's own variables.
+ */
+export const GIT_START_CONTAINER_ENV = "T3FLARE_GIT_START_CONTAINER";
+
+/** Whether `env` marks this git invocation as an explicit action that may start a stopped Container. */
+export const gitStartsContainerOf = (env: Readonly<Record<string, unknown>> | undefined): boolean =>
+  env?.[GIT_START_CONTAINER_ENV] === "1";
+
+/**
+ * Internal router env marker listing extra full ref names in the project repo (JSON string array, e.g. thread handoff
+ * snapshot and staged-index refs) to carry into a new worktree Workspace's seed bundle. Never forwarded into the
+ * Container.
+ */
+export const WORKTREE_EXTRA_REFS_ENV = "T3FLARE_WORKTREE_EXTRA_REFS";
+
+/** Full ref names carried by `WORKTREE_EXTRA_REFS_ENV`, restricted to safe `refs/...` characters without `..`. */
+export const worktreeExtraRefsOf = (env: Readonly<Record<string, unknown>> | undefined): ReadonlyArray<string> => {
+  const raw = env?.[WORKTREE_EXTRA_REFS_ENV];
+  if (typeof raw !== "string" || raw === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is string => typeof entry === "string" && isFullRefName(entry));
+  } catch {
+    return [];
+  }
+};
+
+/**
+ * Internal router env marker listing branch refs (`{ branch, commit }` JSON array, e.g. thread handoff's moved
+ * subagent branches) to bundle into and create in the new Worktree Workspace. Never forwarded into the Container.
+ */
+export const WORKTREE_CARRY_BRANCHES_ENV = "T3FLARE_WORKTREE_CARRY_BRANCHES";
+
+const COMMIT_OBJECT_ID = /^[0-9a-f]{40,64}$/;
+
+/** Validated `{ branch, commit }` entries from `WORKTREE_CARRY_BRANCHES_ENV`. */
+export const worktreeCarryBranchesOf = (
+  env: Readonly<Record<string, unknown>> | undefined,
+): ReadonlyArray<{ readonly branch: string; readonly commit: string }> => {
+  const raw = env?.[WORKTREE_CARRY_BRANCHES_ENV];
+  if (typeof raw !== "string" || raw === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (entry): entry is { readonly branch: string; readonly commit: string } =>
+        entry !== null &&
+        typeof entry === "object" &&
+        typeof (entry as { branch?: unknown }).branch === "string" &&
+        typeof (entry as { commit?: unknown }).commit === "string" &&
+        isFullRefName(`refs/heads/${(entry as { branch: string }).branch}`) &&
+        COMMIT_OBJECT_ID.test((entry as { commit: string }).commit),
+    );
+  } catch {
+    return [];
+  }
+};
+
+/**
+ * Internal router env marker for transactional rollback removals (such as `HandoffGit.apply`'s undo): purges a failed
+ * Worktree Workspace instead of tombstoning its uncommitted checkout. Never forwarded into the Container.
+ */
+export const WORKTREE_PURGE_ON_REMOVE_ENV = "T3FLARE_WORKTREE_PURGE_ON_REMOVE";
+
+/** Whether `env` marks a `git worktree remove` as a rollback that should purge instead of tombstoning. */
+export const worktreePurgeOnRemoveOf = (env: Readonly<Record<string, unknown>> | undefined): boolean =>
+  env?.[WORKTREE_PURGE_ON_REMOVE_ENV] === "1";
 
 /**
  * Where a project's worktree may go: `/w/.wt/<the cwd's project dir>/<one segment>` (t3 builds it from the basename of

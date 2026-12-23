@@ -2763,6 +2763,7 @@ export class WorkspaceDO extends ContainerHost {
     readonly ref: string;
     readonly tips: ReadonlyArray<string>;
     readonly name: string;
+    readonly extraRefs?: ReadonlyArray<string>;
     /** The checkpoint time limit (`checkpointMinutes`), carried by the Environment DO. */
     readonly timeoutMs?: number;
   }): Promise<{
@@ -2774,7 +2775,12 @@ export class WorkspaceDO extends ContainerHost {
   }> {
     this.#alive();
     const bundle = `${HARNESS_ROOT}/tmp/wt-${input.name.replace(/[^A-Za-z0-9-]/g, "")}.bundle`;
-    const script = worktreeBundleScript({ ref: input.ref, tips: input.tips, bundle });
+    const script = worktreeBundleScript({
+      ref: input.ref,
+      tips: input.tips,
+      bundle,
+      ...(input.extraRefs === undefined ? {} : { extraRefs: input.extraRefs }),
+    });
     try {
       const result = await this.exec({ script, cwd: REPO_ROOT, ...checkpointLimit(input.timeoutMs) });
       if (result.exitCode !== 0) return { ok: false, error: result.stderr };
@@ -2825,6 +2831,9 @@ export class WorkspaceDO extends ContainerHost {
     readonly ref: string;
     readonly commit: string;
     readonly config: ReadonlyArray<string>;
+    readonly detach?: boolean;
+    readonly noCheckout?: boolean;
+    readonly carryBranches?: ReadonlyArray<{ readonly branch: string; readonly commit: string }>;
     /** The clone time limit (`cloneMinutes`), carried by the Environment DO. */
     readonly timeoutMs?: number;
   }): Promise<{ readonly ok: boolean; readonly head?: string; readonly error?: string }> {
@@ -2835,7 +2844,15 @@ export class WorkspaceDO extends ContainerHost {
       const copied = await this.#copyFrom(input.parent, input.bundle, local);
       if (copied !== undefined) return { ok: false, error: `the project's bundle could not be copied: ${copied}` };
     }
-    const script = worktreeFinishScript({ bundle: local, ref: input.ref, commit: input.commit, config: input.config });
+    const script = worktreeFinishScript({
+      bundle: local,
+      ref: input.ref,
+      commit: input.commit,
+      config: input.config,
+      ...(input.detach === undefined ? {} : { detach: input.detach }),
+      ...(input.noCheckout === undefined ? {} : { noCheckout: input.noCheckout }),
+      ...(input.carryBranches === undefined ? {} : { carryBranches: input.carryBranches }),
+    });
     try {
       const result = await this.exec({ script, cwd: REPO_ROOT, ...cloneLimit(input.timeoutMs, "worktree checkout") });
       const head = result.stdout.trim().split("\n").at(-1) ?? "";
@@ -2851,8 +2868,9 @@ export class WorkspaceDO extends ContainerHost {
             .catch(() => undefined),
         );
       }
-      // The checkout's own `.gitmodules` now says which paths are submodules.
-      this.ctx.storage.kv.delete(SUBMODULE_HINT_KEY);
+      // The checkout's own `.gitmodules` now says which paths are submodules (keep the hint when `--no-checkout`
+      // deferred writing `.gitmodules` until the caller's checkout runs).
+      if (input.noCheckout !== true) this.ctx.storage.kv.delete(SUBMODULE_HINT_KEY);
       return { ok: true, head };
     } catch (error) {
       return { ok: false, error: describeFailure(error) };

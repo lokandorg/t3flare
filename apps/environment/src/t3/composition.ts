@@ -140,6 +140,7 @@ import { layerAcpRegistry } from "../provider/acpRegistry.ts";
 import * as DurableObjectDatabaseStorage from "./databaseStorage.ts";
 import * as DeletionWake from "./deletionWake.ts";
 import { layerDelegateBaseFetch } from "./delegateBaseFetch.ts";
+import { layerWorktreeCreateRetry } from "./worktreeCreateRetry.ts";
 import { layerCloudHandoffGit, layerCloudHandoffImport } from "./handoffGit.ts";
 import * as ProviderTokens from "./providerTokens.ts";
 import * as RepositoryLookup from "./repositoryLookup.ts";
@@ -156,7 +157,6 @@ import * as LayoutCommandApprovalWrites from "t3/src/workspace/LayoutCommandAppr
 import * as TaskFolders from "t3/src/workspace/TaskFolders.ts";
 import * as TaskFolderStore from "t3/src/workspace/TaskFolderStore.ts";
 import * as WorkspacePaths from "t3/src/workspace/WorkspacePaths.ts";
-import * as GitVcsDriver from "t3/src/vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "t3/src/vcs/VcsDriverRegistry.ts";
 import * as VcsProjectConfig from "t3/src/vcs/VcsProjectConfig.ts";
 import * as VcsProcess from "t3/src/vcs/VcsProcess.ts";
@@ -474,9 +474,12 @@ export const make = (options: CompositionOptions) => {
     VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer)),
   );
   // t3flare: t3's GitHub providers run each operation on a GitHub App token for its repo's owner (`providerTokens.ts`).
+  // t3flare: every `GitVcsDriver` slot uses `layerWorktreeCreateRetry` (ADR-0001 Layer) so transient DO resets,
+  // Container reconnects, and 30 s cold-start timeouts retry on `createWorktree`/`createBranch` without raw
+  // `GitVcsDriver.layer` shadowing it in `provideMerge` compositions.
   const layerSourceControlProviderRegistry = ProviderTokens.layerSourceControlProviderRegistry.pipe(
     Layer.provideMerge(SourceControlBuiltInDrivers.layer),
-    Layer.provideMerge(GitVcsDriver.layer),
+    Layer.provideMerge(layerWorktreeCreateRetry),
     Layer.provideMerge(layerVcsDriverRegistry),
   );
 
@@ -522,28 +525,28 @@ export const make = (options: CompositionOptions) => {
     Layer.provide(layerPullRequestService.pipe(Layer.provide(RuntimeLayer.layerProjectService))),
     Layer.provideMerge(RuntimeLayer.layerProjectSetupScriptRunner),
     Layer.provideMerge(WorktreeSetupTracker.layer),
-    Layer.provideMerge(GitVcsDriver.layer),
+    Layer.provideMerge(layerWorktreeCreateRetry),
     Layer.provideMerge(layerSourceControlProviderRegistry),
     Layer.provideMerge(TextGeneration.layer.pipe(Layer.provide(layerSourceControlProviderRegistry))),
   );
-  const layerGit = Layer.empty.pipe(Layer.provideMerge(layerGitManager), Layer.provideMerge(GitVcsDriver.layer));
+  const layerGit = Layer.empty.pipe(Layer.provideMerge(layerGitManager), Layer.provideMerge(layerWorktreeCreateRetry));
   const layerGitWorkflow = GitWorkflowService.layer.pipe(
     Layer.provideMerge(layerVcsDriverRegistry),
     Layer.provideMerge(layerGit),
   );
   // t3flare: t3's GitHub lookups run on a GitHub App token minted for the repo they name (SPI-1398, `repositoryLookup.ts`).
   const layerSourceControlRepositoryService = RepositoryLookup.layer.pipe(
-    Layer.provideMerge(GitVcsDriver.layer),
+    Layer.provideMerge(layerWorktreeCreateRetry),
     Layer.provideMerge(layerSourceControlProviderRegistry),
   );
   const layerProjectCloneTracker = ProjectCloneTracker.layer.pipe(Layer.provide(layerSourceControlRepositoryService));
   const layerKnownWorkspaces = KnownWorkspaces.layer.pipe(
     Layer.provide(ProjectStore.layer),
-    Layer.provide(GitVcsDriver.layer),
+    Layer.provide(layerWorktreeCreateRetry),
   );
   const layerReview = ReviewService.layer.pipe(
     Layer.provideMerge(layerKnownWorkspaces),
-    Layer.provideMerge(GitVcsDriver.layer),
+    Layer.provideMerge(layerWorktreeCreateRetry),
     Layer.provideMerge(layerVcsDriverRegistry),
   );
   const layerVcs = Layer.empty.pipe(
@@ -593,7 +596,7 @@ export const make = (options: CompositionOptions) => {
     layerWorkspaceEntries,
     layerWorkspaceFileSystem,
     WorkspaceFolders.layer.pipe(
-      Layer.provide(Layer.mergeAll(ProjectStore.layer, TaskFolderStore.layer, GitVcsDriver.layer)),
+      Layer.provide(Layer.mergeAll(ProjectStore.layer, TaskFolderStore.layer, layerWorktreeCreateRetry)),
     ),
   );
   const layerProjectFaviconResolver = ProjectFaviconResolver.layer.pipe(
@@ -921,7 +924,7 @@ export const make = (options: CompositionOptions) => {
     Layer.provideMerge(ThreadViewers.layer),
     Layer.provideMerge(layerResourceDiagnostics),
     Layer.provideMerge(TraceDiagnostics.layer),
-    Layer.provideMerge(TriageService.layer.pipe(Layer.provide(GitVcsDriver.layer))),
+    Layer.provideMerge(TriageService.layer.pipe(Layer.provide(layerWorktreeCreateRetry))),
     Layer.provideMerge(AnalyticsService.layer.pipe(Layer.provide(layerManagedPolicy))),
     Layer.provideMerge(layerExternalLauncher),
     Layer.provideMerge(RemoteOpenTargets.layer.pipe(Layer.provide(ProcessRunner.layer))),

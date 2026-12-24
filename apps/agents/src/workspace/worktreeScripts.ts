@@ -63,9 +63,11 @@ export const worktreeBundleScript = (input: {
     `mkdir -p "$(dirname ${bundle})" && rm -f ${bundle}`,
     `tips=${shellWord(input.tips.filter(isObjectId).join(" "))}`,
     "exclude=()",
-    `for tip in $tips; do git cat-file -e "$tip^{commit}" 2>/dev/null && exclude+=("^$tip"); done`,
+    // One git process for every tip: a remote with hundreds of branches made one per tip cost many seconds.
+    `for tip in $(printf '%s^{commit}\\n' $tips | git cat-file --batch-check='%(objectname) %(objecttype)' | sed -n 's/ commit$//p'); do exclude+=("^$tip"); done`,
     `is_branch=0; git show-ref --verify --quiet "refs/heads/$ref" && is_branch=1`,
-    `have=0; for tip in $tips; do git merge-base --is-ancestor "$commit" "$tip" 2>/dev/null && have=1 && break; done`,
+    `lacking=$(git rev-list --max-count=1 "$commit" \${exclude[@]+"\${exclude[@]}"}) || lacking=$commit`,
+    `have=0; [ -z "$lacking" ] && have=1`,
     "refs=()",
     `if [ $have = 0 ]; then`,
     `  if [ $is_branch = 1 ]; then refs+=("refs/heads/$ref");`,

@@ -128,20 +128,22 @@ export const provenGateOf = async (
 };
 
 /**
- * The reports of the newest hourly bump jobs on main, newest first, at most `count` (a plan that skipped ran no bump job
- * and is passed over; a run whose report cannot be read counts as undefined). Untrusted input: `bumpAttemptOf` reads it.
- * The artifact is unpacked with the runner's `unzip`, one named file to stdout.
+ * The reports of the newest `"t3 bump"` workflow_dispatch jobs on main (excluding `"Update <id>"` runs), newest first,
+ * at most `count` (a plan that skipped ran no bump job and is passed over; a run whose report cannot be read counts as
+ * undefined). Untrusted input: `bumpAttemptOf` reads it. The artifact is unpacked with the runner's `unzip`, one named
+ * file to stdout.
  */
 export const recentBumpReports = async (count: number): Promise<Array<string | undefined>> => {
-  const runs =
+  const allRuns =
     (
       (await api(
         "GET",
-        "/actions/workflows/bump.yml/runs?event=schedule&branch=main&status=completed&per_page=30",
+        "/actions/workflows/bump.yml/runs?event=workflow_dispatch&branch=main&status=completed&per_page=100",
       )) as {
-        workflow_runs?: Array<{ id: number }>;
+        workflow_runs?: Array<{ id: number; display_title?: string }>;
       }
     ).workflow_runs ?? [];
+  const runs = allRuns.filter((run) => run.display_title === "t3 bump");
   const reports: Array<string | undefined> = [];
   for (const run of runs) {
     if (reports.length >= count) break;

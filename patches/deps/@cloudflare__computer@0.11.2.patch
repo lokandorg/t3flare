@@ -1,5 +1,5 @@
 diff --git a/dist/index.d.ts b/dist/index.d.ts
-index 5294407143ae9004c9d661d574b4595f3a1ded40..8ae6d968a0cab948dbed01bf1f339435be409a8b 100644
+index 5294407143ae9004c9d661d574b4595f3a1ded40..c6c389c9bf318c22ea64035fb989713c4e17fd0d 100644
 --- a/dist/index.d.ts
 +++ b/dist/index.d.ts
 @@ -161,6 +161,12 @@ export declare class Workspace {
@@ -16,10 +16,150 @@ index 5294407143ae9004c9d661d574b4595f3a1ded40..8ae6d968a0cab948dbed01bf1f339435
    get db(): Database;
    get observer(): WorkspaceObserver;
 diff --git a/dist/index.js b/dist/index.js
-index c40d1b0784fdc80e4089c86288cd6320a9da2851..0dc9c758cb2cc63b98160cc25d73a28a6c032212 100644
+index c40d1b0784fdc80e4089c86288cd6320a9da2851..1870197e9b144de64b80e3852c714b69999b5317 100644
 --- a/dist/index.js
 +++ b/dist/index.js
-@@ -5245,6 +5245,13 @@ var MountIndex = class {
+@@ -13,6 +13,7 @@ import { t as WORKSPACE_ROOT } from "./shared-Qg5l4ccz.js";
+ import { createHash } from "node:crypto";
+ import { EventEmitter } from "node:events";
+ import { RpcTarget, newWebSocketRpcSession } from "capnweb";
++import { crc32 } from "node:zlib";
+ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+ import { RpcTarget as RpcTarget$1, WorkerEntrypoint } from "cloudflare:workers";
+ // ../dofs/src/errors.ts
+@@ -3833,43 +3834,38 @@ function frameRecord(tag, payload) {
+ function encodeChangePack(db, input) {
+ 	const { block, after, target, generation } = input;
+ 	const encoder = new TextEncoder();
+-	return new ReadableStream({ start(controller) {
+-		let digest = 2166136261;
+-		controller.enqueue(frameRecord(TAG_HEADER, encoder.encode(JSON.stringify({
++	let digest = 2166136261;
++	let objectBytes = 0;
++	let objectCount = 0;
++	function* records() {
++		yield frameRecord(TAG_HEADER, encoder.encode(JSON.stringify({
+ 			version: 1,
+ 			generation
+-		}))));
++		})));
+ 		const emitted = /* @__PURE__ */ new Set();
+-		let objectBytes = 0;
+-		let objectCount = 0;
+-		const emitObjectsFor = (entry) => {
+-			if (entry.kind !== "file") return;
+-			for (const chunk of entry.chunks) {
++		for (const entry of block.entries) {
++			if (entry.kind === "file") for (const chunk of entry.chunks) {
+ 				const key = toHex$1(chunk.hash);
+ 				if (emitted.has(key)) continue;
+ 				emitted.add(key);
+ 				const row = db.one("SELECT bytes FROM vfs_blob_bytes WHERE hash = ?", chunk.hash);
+-				if (row === void 0) {
+-					controller.error(new PackProtocolError(`missing local object ${key}`));
+-					return;
+-				}
+-				const payload = new Uint8Array(row.bytes.byteLength + 32);
+-				payload.set(chunk.hash, 0);
+-				payload.set(row.bytes, 32);
+-				const record = frameRecord(TAG_OBJECT, payload);
++				if (row === void 0) throw new PackProtocolError(`missing local object ${key}`);
++				const bytes = new Uint8Array(row.bytes);
++				const record = new Uint8Array(37 + bytes.byteLength);
++				record[0] = TAG_OBJECT;
++				new DataView(record.buffer).setUint32(1, 32 + bytes.byteLength, false);
++				record.set(chunk.hash, 5);
++				record.set(bytes, 37);
+ 				digest = digestUpdate(digest, record);
+-				controller.enqueue(record);
+-				objectBytes += row.bytes.byteLength;
++				objectBytes += bytes.byteLength;
+ 				objectCount += 1;
++				yield record;
+ 			}
+-		};
+-		for (const entry of block.entries) {
+-			emitObjectsFor(entry);
+ 			const record = frameRecord(TAG_ENTRY, encoder.encode(encodeEntry(entry)));
+ 			digest = digestUpdate(digest, record);
+-			controller.enqueue(record);
++			yield record;
+ 		}
+-		const footer = {
++		yield frameRecord(TAG_FOOTER, encoder.encode(JSON.stringify({
+ 			version: 1,
+ 			generation,
+ 			after,
+@@ -3879,10 +3875,64 @@ function encodeChangePack(db, input) {
+ 			objectCount,
+ 			objectBytes,
+ 			digest: digest.toString(16)
+-		};
+-		controller.enqueue(frameRecord(TAG_FOOTER, encoder.encode(JSON.stringify(footer))));
+-		controller.close();
+-	} }).pipeThrough(gzipStream("gzip")).pipeThrough(rechunk());
++		})));
++	}
++	return storedGzipStream(records());
++}
++/**
++* A gzip stream of stored (uncompressed) deflate blocks, in transport-sized chunks. Compressing a cold push cost
++* more time than it saved: most of its bytes are git packs, already compressed. Added by t3flare's patch.
++*/
++function storedGzipStream(source) {
++	const MAX_STORED = 65535;
++	let crc = 0;
++	let size = 0;
++	let started = false;
++	return new ReadableStream({ pull(controller) {
++		const parts = [];
++		let length = 0;
++		let done = false;
++		while (length < TRANSPORT_CHUNK_BYTES) {
++			const next = source.next();
++			if (next.done === true) {
++				done = true;
++				break;
++			}
++			parts.push(next.value);
++			length += next.value.byteLength;
++		}
++		const raw = new Uint8Array(length);
++		let at = 0;
++		for (const part of parts) {
++			raw.set(part, at);
++			at += part.byteLength;
++		}
++		crc = crc32(raw, crc);
++		size = (size + length) >>> 0;
++		const out = new Uint8Array((started ? 0 : 10) + length + 5 * Math.ceil(length / MAX_STORED) + (done ? 13 : 0));
++		const view = new DataView(out.buffer);
++		let o = 0;
++		if (!started) {
++			out.set([31, 139, 8, 0, 0, 0, 0, 0, 0, 255]);
++			o = 10;
++			started = true;
++		}
++		for (let i = 0; i < length; i += MAX_STORED) {
++			const n = Math.min(MAX_STORED, length - i);
++			view.setUint16(o + 1, n, true);
++			view.setUint16(o + 3, ~n & 65535, true);
++			out.set(raw.subarray(i, i + n), o + 5);
++			o += 5 + n;
++		}
++		if (done) {
++			out[o] = 1;
++			view.setUint16(o + 3, 65535, true);
++			view.setUint32(o + 5, crc, true);
++			view.setUint32(o + 9, size, true);
++		}
++		controller.enqueue(out);
++		if (done) controller.close();
++	} });
+ }
+ function gzipStream(format) {
+ 	return new CompressionStream(format);
+@@ -5245,6 +5295,13 @@ var MountIndex = class {
  		});
  		return this.#inFlight;
  	}
@@ -33,7 +173,7 @@ index c40d1b0784fdc80e4089c86288cd6320a9da2851..0dc9c758cb2cc63b98160cc25d73a28a
  };
  // src/mounts/registry.ts
  function validateRoot(root) {
-@@ -6316,6 +6323,14 @@ var Workspace = class {
+@@ -6316,6 +6373,14 @@ var Workspace = class {
  		if (!this.#provider) this.#provider = new SQLiteWorkspaceProvider(this.#db, { now: this.#now });
  		return this.#provider;
  	}

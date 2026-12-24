@@ -729,7 +729,7 @@ packageExtensionsChecksum: sha256-/aTpW48kFr3+BpwP90JCGT6W9cSLEJW36slUpshdY/Y=
 
 patchedDependencies:
   '@alchemy.run/cloudflare@2.0.0-beta.88': e5fea382afc2f59ab80e25311c617bf74adad7e88d437883489743b8f2f33a6d
-  '@cloudflare/computer@0.11.2': 6c49742eea55fb2cb8ef48ea4d6d0cf5da99ddb9d80b21a8170e85869de00b5a
+  '@cloudflare/computer@0.11.2': 8f62b2c49d09fc9b85605e2c96e7c416c1115bf58dc06a35f7f22bd8ac71ba3b
   '@cursor/sdk@1.5.5': 555fbe36fdc91b00f3d97ea9b4815b4b72a60a627e5d338c001ebdf6d2b872f9
   '@earendil-works/pi-durable@1.5.0': 73fe9e7d73f3fbb3d9895aeffc94157f1e8b9560d8c0c8d5b692229f2711644a
   '@effect/platform-node-shared@4.2.0': 393050df0c8016bd28dd54bd330bd658ad48bc1a7b0fc25c007d772fc430f987
@@ -785,7 +785,7 @@ importers:
     dependencies:
       '@cloudflare/computer':
         specifier: 0.11.2
-        version: 0.11.2(patch_hash=6c49742eea55fb2cb8ef48ea4d6d0cf5da99ddb9d80b21a8170e85869de00b5a)(@cloudflare/workers-types@5.20261108.1)(@platformatic/vfs@0.5.0)(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.12.4)(esbuild@0.28.2)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@5.9.3)(yaml@2.9.0))(just-bash@3.6.0(supports-color@10.2.2))(zod@4.6.7)
+        version: 0.11.2(patch_hash=8f62b2c49d09fc9b85605e2c96e7c416c1115bf58dc06a35f7f22bd8ac71ba3b)(@cloudflare/workers-types@5.20261108.1)(@platformatic/vfs@0.5.0)(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.12.4)(esbuild@0.28.2)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@5.9.3)(yaml@2.9.0))(just-bash@3.6.0(supports-color@10.2.2))(zod@4.6.7)
       '@earendil-works/chord':
         specifier: 1.5.0
         version: 1.5.0(esbuild@0.28.2)(ws@8.22.0)
@@ -1038,7 +1038,7 @@ importers:
     dependencies:
       '@cloudflare/computer':
         specifier: 0.11.2
-        version: 0.11.2(patch_hash=6c49742eea55fb2cb8ef48ea4d6d0cf5da99ddb9d80b21a8170e85869de00b5a)(@cloudflare/workers-types@5.20261108.1)(@platformatic/vfs@0.5.0)(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.12.4)(esbuild@0.28.2)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@7.0.2)(yaml@2.9.0))(just-bash@3.6.0(supports-color@10.2.2))(zod@4.6.7)
+        version: 0.11.2(patch_hash=8f62b2c49d09fc9b85605e2c96e7c416c1115bf58dc06a35f7f22bd8ac71ba3b)(@cloudflare/workers-types@5.20261108.1)(@platformatic/vfs@0.5.0)(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.12.4)(esbuild@0.28.2)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@7.0.2)(yaml@2.9.0))(just-bash@3.6.0(supports-color@10.2.2))(zod@4.6.7)
       '@earendil-works/chord':
         specifier: 1.5.0
         version: 1.5.0(esbuild@0.28.2)(ws@8.22.0)
@@ -9647,7 +9647,7 @@ snapshots:
       react: 19.3.0
       react-dom: 19.3.0(react@19.3.0)
 
-  '@cloudflare/computer@0.11.2(patch_hash=6c49742eea55fb2cb8ef48ea4d6d0cf5da99ddb9d80b21a8170e85869de00b5a)(@cloudflare/workers-types@5.20261108.1)(@platformatic/vfs@0.5.0)(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.12.4)(esbuild@0.28.2)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@5.9.3)(yaml@2.9.0))(just-bash@3.6.0(supports-color@10.2.2))(zod@4.6.7)':
+  '@cloudflare/computer@0.11.2(patch_hash=8f62b2c49d09fc9b85605e2c96e7c416c1115bf58dc06a35f7f22bd8ac71ba3b)(@cloudflare/workers-types@5.20261108.1)(@platformatic/vfs@0.5.0)(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.12.4)(esbuild@0.28.2)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@5.9.3)(yaml@2.9.0))(just-bash@3.6.0(supports-color@10.2.2))(zod@4.6.7)':
     dependencies:
       capnweb: 0.12.0
     optionalDependencies:
@@ -9657,7 +9657,7 @@ snapshots:
       vite: '@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.12.4)(esbuild@0.28.2)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@5.9.3)(yaml@2.9.0)'
       zod: 4.6.7
 
-  '@cloudflare/computer@0.11.2(patch_hash=6c49742eea55fb2cb8ef48ea4d6d0cf5da99ddb9d80b21a8170e85869de00b5a)(@cloudflare/workers-types@5.20261108.1)(@platformatic/vfs@0.5.0)(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.12.4)(esbuild@0.28.2)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@7.0.2)(yaml@2.9.0))(just-bash@3.6.0(supports-color@10.2.2))(zod@4.6.7)':
+  '@cloudflare/computer@0.11.2(patch_hash=8f62b2c49d09fc9b85605e2c96e7c416c1115bf58dc06a35f7f22bd8ac71ba3b)(@cloudflare/workers-types@5.20261108.1)(@platformatic/vfs@0.5.0)(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.12.4)(esbuild@0.28.2)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@7.0.2)(yaml@2.9.0))(just-bash@3.6.0(supports-color@10.2.2))(zod@4.6.7)':
     dependencies:
       capnweb: 0.12.0
     optionalDependencies:

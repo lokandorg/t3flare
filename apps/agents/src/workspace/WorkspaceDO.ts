@@ -753,6 +753,7 @@ export class WorkspaceDO extends ContainerHost {
     });
     const skillSet = this.#skillSet;
     this.#workspace = new ComputerWorkspace({
+      syncTelemetryEnabled: true,
       storage: ctx.storage,
       // Track every sync (including `SessionDO` post-exec `pullOnceImpl`) and fs mutation so VFS compaction
       // never races in-flight pulls, pushes, or streamed writes regardless of command duration.

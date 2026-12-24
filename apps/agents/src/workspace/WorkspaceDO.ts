@@ -43,6 +43,8 @@ import type {
   GitAnswer,
   GitRun,
   ProcessAnswer,
+  ProcessAuthAnswer,
+  ProcessAuthInput,
   ProcessInputAnswer,
   ProcessReadAnswer,
   ProcessReadInput,
@@ -85,6 +87,7 @@ import {
   SKILLS_WAIT_SECONDS,
   STOP_GRACE_SECONDS,
   TEMP_FILES_HOURS,
+  MAX_CLI_SIGN_IN_BYTES,
 } from "@t3flare/harness-registry";
 import { BaseBuild } from "./baseBuild.ts";
 import {
@@ -209,7 +212,7 @@ import {
 import { CLI_HOMES } from "@t3flare/sandbox-image/process";
 import type { EndpointFailureRecord } from "@t3flare/session-protocol";
 import { AuthRunner, isAuthRunnerOf, platformAuthRunnerContainer } from "./authRunner.ts";
-import { cleanupHomeArgv, materializeAuthArgv } from "./authRunnerScripts.ts";
+import { captureAuthArgv, cleanupHomeArgv, materializeAuthArgv } from "./authRunnerScripts.ts";
 import { ProcessHost, type ProcessMarker } from "./processHost.ts";
 import { scrollbackStore } from "./agentScrollback.ts";
 import { AgentTerminals, type ForgottenExit } from "./agentTerminals.ts";
@@ -921,18 +924,21 @@ export class WorkspaceDO extends ContainerHost {
         return { sandbox };
       },
       materializeAuth: async (key, files) => {
-        const container = this.ctx.container;
-        if (container === undefined || !container.running) throw new Error("the Container is not running");
-        const proc = await container.exec([...materializeAuthArgv()], {
-          stdin: "pipe",
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const writer = proc.stdin?.getWriter();
-        await writer?.write(new TextEncoder().encode(JSON.stringify({ root: `${CLI_HOMES}/.auth-${key}`, files })));
-        await writer?.close();
-        const code = await proc.exitCode;
-        if (code !== 0) throw new Error(`auth file materialization exited ${code}`);
+        await this.#authScript(materializeAuthArgv(), { root: `${CLI_HOMES}/.auth-${key}`, files });
+      },
+      writeAuth: async (key, files) => {
+        await this.#authScript(materializeAuthArgv(), { root: `${CLI_HOMES}/${key}`, files });
+      },
+      readAuth: async (key, files) => {
+        const answer = JSON.parse(
+          await this.#authScript(captureAuthArgv(), {
+            root: `${CLI_HOMES}/${key}`,
+            captureFiles: files,
+            maxBytes: MAX_CLI_SIGN_IN_BYTES,
+          }),
+        ) as { readonly ok: boolean; readonly files?: Readonly<Record<string, string>> };
+        if (!answer.ok || answer.files === undefined) throw new Error("reading the auth files failed");
+        return answer.files;
       },
       cleanupHome: async (key) => {
         const container = this.ctx.container;
@@ -941,6 +947,20 @@ export class WorkspaceDO extends ContainerHost {
         await proc.exitCode.catch(() => undefined);
       },
     });
+  }
+
+  /** Runs an auth script in the Container, its input on stdin (never argv or the environment); answers its stdout. */
+  async #authScript(argv: ReadonlyArray<string>, input: unknown): Promise<string> {
+    const container = this.ctx.container;
+    if (container === undefined || !container.running) throw new Error("the Container is not running");
+    const proc = await container.exec([...argv], { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+    const stdout = new Response(proc.stdout).text();
+    const writer = proc.stdin?.getWriter();
+    await writer?.write(new TextEncoder().encode(JSON.stringify(input)));
+    await writer?.close();
+    const code = await proc.exitCode;
+    if (code !== 0) throw new Error(`auth file script exited ${code}`);
+    return stdout;
   }
 
   /**
@@ -3258,6 +3278,11 @@ export class WorkspaceDO extends ContainerHost {
   /** SPI-1172: the process's last model relay answer this turn, for the Environment's CLI wrapper when the turn fails. */
   processModelFailure(key: string): EndpointFailureRecord | null {
     return this.#relayFailures.last(key);
+  }
+
+  /** A live CLI process's own sign-in files, read back (and replaced) for the Environment's sealed copy. */
+  processAuth(input: ProcessAuthInput): Promise<ProcessAuthAnswer> {
+    return this.#processes.auth(input);
   }
 
   processSignal(key: string): Promise<ProcessAnswer> {

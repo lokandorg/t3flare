@@ -39,6 +39,8 @@ export interface SealedStore {
   readonly available: boolean;
   /** Seals `value` under `name`, replacing any value there. Rejects with `CredentialsKeyMissing` without a key. */
   put(name: string, value: string): Promise<SealedMark>;
+  /** `put`, unless `still` is false once the value is sealed, checked as it is written; whether it was written. */
+  putIf(name: string, value: string, still: () => boolean): Promise<boolean>;
   /** The value under `name`, or undefined (none, no key, or one this key does not open). */
   open(name: string): Promise<string | undefined>;
   mark(name: string): SealedMark;
@@ -179,6 +181,12 @@ export const sealedStore = (
       const { iv, data, fingerprint } = await sealer.seal(PREFIX + name, value);
       kv.put<SealedRecord>(PREFIX + name, { v: 1, iv, data, setAt: now(), fingerprint });
       return mark(name);
+    },
+    putIf: async (name, value, still) => {
+      const { iv, data, fingerprint } = await sealer.seal(PREFIX + name, value);
+      if (!still()) return false;
+      kv.put<SealedRecord>(PREFIX + name, { v: 1, iv, data, setAt: now(), fingerprint });
+      return true;
     },
     remove: (name) => void kv.delete(PREFIX + name),
   };

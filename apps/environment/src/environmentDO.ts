@@ -295,6 +295,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
             processInput: (key, seq, data) => rpc().processInput(key, seq, data),
             processTurn: (key, active) => rpc().processTurn(key, active),
             processSignal: (key) => rpc().processSignal(key),
+            processAuth: (input) => rpc().processAuth(input),
             processHeartbeat: (keys) => rpc().processHeartbeat(keys),
             processRead: (input) => rpc().processRead(input),
             processModelFailure: (key) => rpc().processModelFailure(key),

@@ -32,6 +32,8 @@ import type {
   GitAnswer,
   GitRun,
   ProcessAnswer,
+  ProcessAuthAnswer,
+  ProcessAuthInput,
   ProcessInputAnswer,
   ProcessReadAnswer,
   ProcessReadInput,
@@ -273,6 +275,7 @@ export interface WorkspaceRpc {
   processInput(key: string, seq: number, data: Uint8Array | null): Promise<ProcessInputAnswer>;
   processTurn(key: string, active: boolean): Promise<ProcessAnswer>;
   processSignal(key: string): Promise<ProcessAnswer>;
+  processAuth(input: ProcessAuthInput): Promise<ProcessAuthAnswer>;
   processHeartbeat(keys: ReadonlyArray<string>): Promise<ProcessAnswer>;
   processRead(input: ProcessReadInput): Promise<ProcessReadAnswer>;
   /** SPI-1172: the process's last model relay answer this turn, classified (null: a success, or none). */

@@ -22,6 +22,8 @@ export { MAX_CLI_SIGN_IN_BYTES, MAX_CLI_SIGN_IN_HINT_LENGTH, MAX_CLI_SIGN_IN_KEY
 const KEY_SEGMENT = /^[A-Za-z0-9._-]+$/;
 
 const META_PREFIX = "t3flare:cli-sign-in:meta:";
+/** Which sign-in a stored bundle belongs to: new with every `save`, kept by `renew`. */
+const GENERATION_PREFIX = "t3flare:cli-sign-in:generation:";
 const INDEX_KEY = "t3flare:cli-sign-in:index";
 
 const assertSegment = (value: string, label: "driver" | "instanceId"): string => {
@@ -45,6 +47,9 @@ export const cliSignInRecordName = (driver: string, instanceId: string): string 
 
 const metaKeyOf = (driver: string, instanceId: string): string =>
   `${META_PREFIX}${assertSegment(driver, "driver")}:${assertSegment(instanceId, "instanceId")}`;
+
+const generationKeyOf = (driver: string, instanceId: string): string =>
+  `${GENERATION_PREFIX}${assertSegment(driver, "driver")}:${assertSegment(instanceId, "instanceId")}`;
 
 const indexEntryOf = (driver: string, instanceId: string): string =>
   `${assertSegment(driver, "driver")}:${assertSegment(instanceId, "instanceId")}`;
@@ -116,6 +121,13 @@ export interface CliSignInStore {
     bundle: CliSignInBundle,
     meta?: CliSignInMetaInput,
   ): Promise<CliSignInStatus>;
+  /**
+   * Replaces files of the sign-in `generation` names with the ones its CLI renewed; false, and nothing kept, when the
+   * Owner has signed out or in again since.
+   */
+  renew(driver: string, instanceId: string, generation: string, files: CliSignInBundle["files"]): Promise<boolean>;
+  /** The stored sign-in's generation, or undefined when there is none. */
+  generation(driver: string, instanceId: string): string | undefined;
   /** Opens and re-validates the sealed opaque file bundle, or undefined when missing/unreadable. */
   load(driver: string, instanceId: string): Promise<CliSignInBundle | undefined>;
   /** Deletes both the sealed bundle and its secret-free metadata; returns whether an entry existed. */
@@ -203,7 +215,11 @@ export const cliSignInStore = (deps: CliSignInStoreDeps): CliSignInStore => {
       const validated = validateCliSignInBundle(bundle);
       const recordName = cliSignInRecordName(validDriver, validInstance);
       const payload: SealedCliSignInPayload = { v: 1, files: validated.files };
+      // Before and after: a `renew` or a read of the generation that overlaps this save never passes for the new sign-in.
+      const generationKey = generationKeyOf(validDriver, validInstance);
+      kv.put(generationKey, crypto.randomUUID());
       await sealed.put(recordName, JSON.stringify(payload));
+      kv.put(generationKey, crypto.randomUUID());
       const ts = now();
       const existing = readMeta(validDriver, validInstance);
       const storedMeta: StoredCliSignInMeta = {
@@ -222,6 +238,31 @@ export const cliSignInStore = (deps: CliSignInStoreDeps): CliSignInStore => {
       const index = readIndex();
       if (!index.includes(entry)) kv.put(INDEX_KEY, [...index, entry]);
       return statusOf(validDriver, validInstance);
+    },
+
+    generation(driver, instanceId) {
+      if (!sealed.mark(cliSignInRecordName(driver, instanceId)).set) return undefined;
+      // A sign-in stored before generations were kept has none.
+      return kv.get<string>(generationKeyOf(driver, instanceId)) ?? "";
+    },
+
+    async renew(driver, instanceId, generation, files) {
+      const current = () => this.generation(driver, instanceId) === generation;
+      const stored = current() ? await this.load(driver, instanceId) : undefined;
+      if (stored === undefined || !current()) return false;
+      const validated = validateCliSignInBundle({ files: { ...stored.files, ...files } });
+      const payload: SealedCliSignInPayload = { v: 1, files: validated.files };
+      if (!(await sealed.putIf(cliSignInRecordName(driver, instanceId), JSON.stringify(payload), current)))
+        return false;
+      const meta = readMeta(driver, instanceId);
+      if (meta !== undefined)
+        kv.put(metaKeyOf(driver, instanceId), {
+          ...meta,
+          updatedAt: now(),
+          fileCount: validated.fileCount,
+          totalBytes: validated.totalBytes,
+        });
+      return true;
     },
 
     async load(driver, instanceId) {
@@ -245,6 +286,7 @@ export const cliSignInStore = (deps: CliSignInStoreDeps): CliSignInStore => {
       const existed = sealed.mark(recordName).set || readMeta(validDriver, validInstance) !== undefined;
       sealed.remove(recordName);
       kv.delete(metaKeyOf(validDriver, validInstance));
+      kv.delete(generationKeyOf(validDriver, validInstance));
       const entry = indexEntryOf(validDriver, validInstance);
       const index = readIndex();
       if (index.includes(entry)) {

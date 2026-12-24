@@ -48,6 +48,8 @@ const harness = (
     failSpawn?: boolean;
     materializeAuth?: ProcessHostDeps["materializeAuth"];
     cleanupHome?: ProcessHostDeps["cleanupHome"];
+    readAuth?: ProcessHostDeps["readAuth"];
+    writeAuth?: ProcessHostDeps["writeAuth"];
   } = {},
 ) => {
   const procs: Array<ReturnType<typeof fakeProcess>> = [];
@@ -74,6 +76,8 @@ const harness = (
     allowProbe: options.allowProbe ?? true,
     ...(options.materializeAuth === undefined ? {} : { materializeAuth: options.materializeAuth }),
     ...(options.cleanupHome === undefined ? {} : { cleanupHome: options.cleanupHome }),
+    ...(options.readAuth === undefined ? {} : { readAuth: options.readAuth }),
+    ...(options.writeAuth === undefined ? {} : { writeAuth: options.writeAuth }),
   });
   return { host, procs, spawned, killed, remembered: () => remembered };
 };
@@ -182,5 +186,29 @@ describe("ProcessHost security & protocol invariants", () => {
       await failing.host.start(start("proc-fail", { authFiles: { ".credentials.json": btoa("x") } })),
     ).toMatchObject({ ok: false });
     expect(cleaned).toEqual(["proc-auth", "proc-fail"]);
+  });
+
+  it("reads and writes only the auth files a live process was started with", async () => {
+    const home: Record<string, string> = {};
+    const h = harness({
+      materializeAuth: async (_key, files) => void Object.assign(home, files),
+      writeAuth: async (_key, files) => void Object.assign(home, files),
+      readAuth: async (_key, files) => Object.fromEntries(files.map((file) => [file, home[file]!])),
+    });
+    const path = "claude/.credentials.json";
+    await h.host.start(start("proc-auth", { authFiles: { [path]: btoa("old") } }));
+    expect(await h.host.auth({ key: "proc-auth", files: [path], put: { [path]: btoa("new") } })).toEqual({
+      [path]: btoa("new"),
+    });
+    await expect(h.host.auth({ key: "proc-auth", files: ["claude/settings.json"] })).rejects.toThrow(
+      /not an auth file/,
+    );
+    await expect(
+      h.host.auth({ key: "proc-auth", files: [path], put: { "claude/settings.json": btoa("x") } }),
+    ).rejects.toThrow(/not an auth file/);
+    expect(home).toEqual({ [path]: btoa("new") });
+    h.procs[0]!.exit(0);
+    await tick();
+    expect(await h.host.auth({ key: "proc-auth", files: [path] })).toBeNull();
   });
 });

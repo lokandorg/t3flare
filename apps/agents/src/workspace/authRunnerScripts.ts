@@ -74,8 +74,10 @@ for (const [relPath, b64] of Object.entries(files)) {
   if (parentReal !== rootReal && !parentReal.startsWith(rootReal + "/")) {
     throw new Error("resolved auth directory escaped ephemeral root");
   }
-  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW || 0);
-  const fd = fs.openSync(target, flags, 0o600);
+  // Renamed into place: a live CLI reading the file never sees half of it.
+  const staged = target + ".t3flare-" + process.pid;
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0);
+  const fd = fs.openSync(staged, flags, 0o600);
   try {
     const buf = Buffer.from(String(b64), "base64");
     fs.writeSync(fd, buf, 0, buf.length, 0);
@@ -83,6 +85,7 @@ for (const [relPath, b64] of Object.entries(files)) {
   } finally {
     fs.closeSync(fd);
   }
+  fs.renameSync(staged, target);
 }
 process.stdout.write(JSON.stringify({ ok: true }) + "\n");
 `;

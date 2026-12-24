@@ -442,6 +442,19 @@ export interface ProcessStartInput {
   readonly authFiles?: Readonly<Record<string, string>>;
 }
 
+/**
+ * Reads a live process's own auth files (only paths its start gave it), after writing `put` over them when given: a CLI
+ * renews its sign-in in its ephemeral home, and the renewed files must outlive it.
+ */
+export interface ProcessAuthInput {
+  readonly key: string;
+  readonly files: ReadonlyArray<string>;
+  readonly put?: Readonly<Record<string, string>>;
+}
+
+/** The files (relative path -> base64), or null: no such process, or its Container is gone. */
+export type ProcessAuthAnswer = Readonly<Record<string, string>> | null;
+
 /** A Tool handle or a model handle: 32 random bytes, hex. */
 export const HANDLE = /^[0-9a-f]{64}$/;
 

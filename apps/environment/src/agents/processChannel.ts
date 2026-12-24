@@ -17,6 +17,8 @@ import type { NativeCallRecorder } from "../provider/cli/nativeCalls.ts";
 import type { EndpointFailureRecord } from "@t3flare/session-protocol";
 import type {
   ProcessAnswer,
+  ProcessAuthAnswer,
+  ProcessAuthInput,
   ProcessCli,
   ProcessFrame,
   ProcessInputAnswer,
@@ -49,6 +51,7 @@ export interface ProcessRemote {
   processSignal(key: string): Promise<ProcessAnswer>;
   processHeartbeat(keys: ReadonlyArray<string>): Promise<ProcessAnswer>;
   processRead(input: ProcessReadInput): Promise<ProcessReadAnswer>;
+  processAuth?(input: ProcessAuthInput): Promise<ProcessAuthAnswer>;
   /** SPI-1172: the process's last model relay answer this turn, classified (null: a success, or none). */
   processModelFailure?(key: string): Promise<EndpointFailureRecord | null>;
 }
@@ -157,6 +160,8 @@ export class ChannelProcess {
   parkAfterMs: number | undefined;
   /** The CLI's own approval requests read off its stdout (SPI-1389), set by the spawner. */
   nativeCalls: NativeCallRecorder | undefined;
+  /** Told when a turn starts or ends (`claudeSignInSync.ts`), set by the spawner. */
+  onTurn: ((active: boolean) => void) | undefined;
   readonly stdout = new ByteQueue(QUEUE_BYTES, "wait");
   readonly stderr = new ByteQueue(QUEUE_BYTES, "drop-oldest");
   readonly exit: Promise<number>;
@@ -266,6 +271,7 @@ export class ChannelProcess {
   /** The thread's turn started or ended: the Workspace's hold of the Container (review F7). */
   turn(active: boolean): void {
     if (this.exitCode !== undefined) return;
+    this.onTurn?.(active);
     this.place.remote
       .processTurn(this.key, active)
       .then((answer) => this.checkAnswer(answer))

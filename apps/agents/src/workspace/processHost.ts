@@ -31,6 +31,8 @@ import { MODEL_HANDLE_ENV } from "@t3flare/models/relay";
 import { isProcessMarker, PROCESS_SHELL, processCommand, type ProcessFile } from "@t3flare/sandbox-image/process";
 import type {
   ProcessAnswer,
+  ProcessAuthAnswer,
+  ProcessAuthInput,
   ProcessFrame,
   ProcessInputAnswer,
   ProcessReadAnswer,
@@ -120,6 +122,10 @@ export interface ProcessHostDeps {
    * exposure and Linux's 128 KiB `MAX_ARG_STRLEN`). When absent (unit tests), `processCommand` writes them inline.
    */
   readonly materializeAuth?: (key: string, files: Readonly<Record<string, string>>) => Promise<void>;
+  /** Writes auth files into a live process's home. */
+  readonly writeAuth?: (key: string, files: Readonly<Record<string, string>>) => Promise<void>;
+  /** Reads auth files from a live process's home. */
+  readonly readAuth?: (key: string, files: ReadonlyArray<string>) => Promise<Readonly<Record<string, string>>>;
   /** Removes a process's ephemeral Container-local home (`/var/lib/t3flare/cli/<key>`) and any auth staging dir on exit. */
   readonly cleanupHome?: (key: string) => Promise<void>;
 }
@@ -154,6 +160,8 @@ interface Proc {
   readonly modelHandle: string | undefined;
   /** The Model endpoints its model handle is for (its profile's). */
   readonly modelEndpoints: ReadonlySet<string>;
+  /** The auth files it was started with, by relative path: all that `auth` reads or writes. */
+  readonly authPaths: ReadonlySet<string>;
 }
 
 /** Who a model handle speaks for: a live CLI process of this Workspace (its key is the handle's id in logs). */
@@ -377,6 +385,7 @@ export class ProcessHost {
       killing: false,
       modelHandle: (input.modelRelay ?? []).length > 0 ? newHandle() : undefined,
       modelEndpoints: new Set(input.modelRelay ?? []),
+      authPaths: new Set(Object.keys(validatedAuth ?? {})),
     };
     release();
     this.#procs.set(input.key, proc);
@@ -512,6 +521,18 @@ export class ProcessHost {
   /** Frames waiting for the Environment's next read (tests, and the stop's last look). */
   pendingFrames(): ReadonlyArray<ProcessFrame> {
     return [...(this.#sent?.frames ?? []), ...this.#pending];
+  }
+
+  /** `ProcessAuthInput`. Refuses a path the process was not started with. */
+  async auth(input: ProcessAuthInput): Promise<ProcessAuthAnswer> {
+    const proc = this.#procs.get(input.key);
+    if (proc === undefined || proc.exited || proc.process === undefined || !this.#deps.running()) return null;
+    if (this.#deps.readAuth === undefined || this.#deps.writeAuth === undefined) return null;
+    const put = input.put === undefined ? undefined : validateCliSignInBundle({ files: input.put }).files;
+    if ([...input.files, ...Object.keys(put ?? {})].some((path) => !proc.authPaths.has(path)))
+      throw new Error("t3flare: not an auth file of this process");
+    if (put !== undefined) await this.#deps.writeAuth(input.key, put);
+    return validateCliSignInBundle({ files: await this.#deps.readAuth(input.key, input.files) }).files;
   }
 
   /** stdin bytes number `seq` (0, 1, …); null closes stdin. */

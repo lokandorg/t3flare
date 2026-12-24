@@ -26,7 +26,7 @@ import { AntigravitySpawn } from "../provider/cli/antigravityDriver.ts";
 import { CliSpawn } from "../provider/cli/wrapper.ts";
 import { takeEnvironmentSkillsAt } from "../provider/cli/environmentSkillsTake.ts";
 import { claudeRelayOf } from "../provider/cli/claudeEndpoints.ts";
-import { CLAUDE_SIGN_IN_DRIVER } from "../provider/cli/claudeAuth.ts";
+import { claudeSignInSyncOf } from "../provider/cli/claudeSignInSync.ts";
 import { CLAUDE_CLI_DRIVER } from "../provider/cli/claudeDriver.ts";
 import { opencodeRelayOf } from "../provider/cli/opencodeEndpoints.ts";
 import { lineMapper, piLineFromPi, piLineToPi, piRelayOf } from "../provider/cli/piEndpoints.ts";
@@ -187,14 +187,11 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
     // Model endpoint slug, so relayed API-key launches never receive CLI sign-in auth files).
     const targetsClaudeRelay =
       name === "claude-agent-acp" && isClaudeRelayEndpointSlug(session?.model, claudeRelay?.endpoints ?? []);
-    const claudeDirectBundle =
-      name === "claude-agent-acp" &&
-      !targetsClaudeRelay &&
-      services.cliSignIns?.has(CLAUDE_SIGN_IN_DRIVER, CLAUDE_CLI_DRIVER) === true
-        ? yield* Effect.promise(() =>
-            services.cliSignIns!.load(CLAUDE_SIGN_IN_DRIVER, CLAUDE_CLI_DRIVER).catch(() => undefined),
-          )
+    const claudeSync =
+      name === "claude-agent-acp" && !targetsClaudeRelay && services.cliSignIns !== undefined
+        ? claudeSignInSyncOf(services.cliSignIns, CLAUDE_CLI_DRIVER)
         : undefined;
+    const claudeDirectBundle = claudeSync === undefined ? undefined : yield* Effect.promise(() => claudeSync.current());
     const claudeDirect = claudeDirectBundle === undefined ? undefined : { authFiles: claudeDirectBundle.files };
     // SPI-1169: OpenCode on the endpoints whose API it speaks.
     const opencodeRelay =
@@ -329,6 +326,8 @@ export const spawnCli = (command: ChildProcess.StandardCommand) =>
       }),
       (running: ChannelProcess) => Effect.sync(() => running.kill()),
     );
+    if (claudeSync !== undefined && claudeDirectBundle !== undefined && launch.authFiles !== undefined)
+      claudeSync.follow(process, claudeDirectBundle);
     if (session !== undefined) session.process = process;
     const stdin = command.options.stdin;
     const endOnDone =

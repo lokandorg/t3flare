@@ -9,6 +9,8 @@
 //   endpoints' small model (`defaultTextModel`), else their default model (`defaultSmallModel`). With no endpoint that
 //   lists a model, text generation says to set one up.
 //
+// With no Model endpoint at all, a branch name is made from the message's own words (`branchNameOf`).
+//
 // Every failure says which endpoint failed, and never holds a vendor's body or a key. On an endpoint's
 // model, a failure t3's own operations add after the reply (`fromRunner`: `generatedThreadTitle`'s placeholder title, and
 // `withoutInvestigation`'s refusal) is named too (`namingEndpoint`).
@@ -25,6 +27,7 @@ import {
   NO_ENDPOINT_MESSAGE,
   parseEndpointSlug,
 } from "@t3flare/models/endpoints";
+import { formatGeneratedBranchName, sanitizeBranchFragment } from "@t3tools/shared/git";
 import * as Effect from "effect/Effect";
 
 import { TEXT_GENERATION_MARGIN_MS } from "@t3flare/harness-registry";
@@ -132,6 +135,19 @@ const namingEndpoint =
   (input: I): Effect.Effect<A, TextGenerationError> =>
     operation(input).pipe(Effect.mapError((error) => namedFailure(error, input.modelSelection)));
 
+const BRANCH_WORDS = 6;
+
+/** A branch name from the message's first words, or undefined when it has none a branch can hold. */
+export const branchNameOf = (message: string): string | undefined => {
+  const words = message
+    .replace(/https?:\/\/\S+/g, " ")
+    .split(/\s+/)
+    .map((word) => word.replace(/\//g, "-"))
+    .filter((word) => /[a-z0-9]/i.test(word))
+    .slice(0, BRANCH_WORDS);
+  return words.length === 0 ? undefined : sanitizeBranchFragment(words.join("-"));
+};
+
 export const makePiDurableTextGeneration = (): ProviderTextGeneration => {
   const base = TextGenerationOperations.fromRunner(
     "PiDurableTextGeneration",
@@ -141,7 +157,15 @@ export const makePiDurableTextGeneration = (): ProviderTextGeneration => {
     generateTranscriptionPostProcessing: namingEndpoint(base.generateTranscriptionPostProcessing),
     generateCommitMessage: namingEndpoint(base.generateCommitMessage),
     generatePrContent: namingEndpoint(base.generatePrContent),
-    generateBranchName: namingEndpoint(base.generateBranchName),
+    generateBranchName: (input) => {
+      const endpoints = environmentServices().modelEndpoints?.() ?? EMPTY_ENDPOINTS;
+      // A custom naming is the owner's instructions to a model, which words alone cannot follow.
+      const branch =
+        endpoints.endpoints.length === 0 && input.naming?.mode !== "custom" ? branchNameOf(input.message) : undefined;
+      return branch === undefined
+        ? namingEndpoint(base.generateBranchName)(input)
+        : Effect.succeed({ branch: formatGeneratedBranchName(branch, input.naming) });
+    },
     generateThreadTitle: namingEndpoint(base.generateThreadTitle),
     generateReviewGuide: namingEndpoint(base.generateReviewGuide),
   };

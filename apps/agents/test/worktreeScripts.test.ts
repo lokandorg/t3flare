@@ -29,8 +29,9 @@ const env = {
   GIT_CONFIG_NOSYSTEM: "1",
 };
 
+// The Container's `sh` is dash: bash would accept arrays that fail there.
 const sh = (cwd: string, script: string) => {
-  const result = spawnSync("bash", ["-c", script], { cwd, encoding: "utf8", env });
+  const result = spawnSync("dash", ["-c", script], { cwd, encoding: "utf8", env });
   return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
 };
 const git = (cwd: string, args: string) => {

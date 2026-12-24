@@ -7,41 +7,36 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { bindEnvironmentServices, type EnvironmentServices } from "../src/agents/bindings.ts";
 import { planSweep, purgeDue, referencesFrom, sweep, sweepSettingsOf } from "../src/agents/deletion.ts";
+import { planPurge, purgeNow } from "../src/agents/workspaceActions.ts";
+import { workspacesView } from "../src/agents/workspaceView.ts";
 import type { WorkspaceRecord } from "../src/agents/workspaces.ts";
+import { record as workspaceRecord, t3Tables, viewDeps } from "./fixtures/workspaces.ts";
 import { nodeSqlStorage } from "./nodeSqlStorage.ts";
-
-const t3Tables = () => {
-  const sql = nodeSqlStorage();
-  sql.exec(
-    "CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT, archived_at TEXT)",
-  );
-  sql.exec(
-    "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, deleted_at TEXT, archived_at TEXT, payload_json TEXT)",
-  );
-  sql.exec("CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, status TEXT)");
-  return sql;
-};
 
 describe("Workspace references from real SQLite projection tables", () => {
   it("tracks projects (archived/subdirs), live worktree threads, open runs, and latest release dates without capping holders", () => {
     const sql = t3Tables();
-    sql.exec("INSERT INTO projection_projects VALUES ('p1', '/w/mono/packages/app', NULL, '2026-01-01')");
-    sql.exec("INSERT INTO projection_projects VALUES ('p2', '/w/gone', '2026-01-05T00:00:00Z', NULL)");
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t1', 'p1', NULL, NULL, '{"worktreePath":"/w/.wt/app/feat-1"}')`,
+      "INSERT INTO projection_projects VALUES ('p1', 'Mono', '/w/mono/packages/app', '2026-01-01', NULL, '2026-01-01')",
     );
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t2', 'p1', '2026-01-09T00:00:00Z', NULL, '{"worktreePath":"/w/.wt/app/feat-2"}')`,
+      "INSERT INTO projection_projects VALUES ('p2', 'Gone', '/w/gone', '2026-01-01', '2026-01-05T00:00:00Z', NULL)",
     );
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t3', 'p2', NULL, NULL, '{"worktreePath":null}')`,
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t1', 'p1', 'T1', NULL, NULL, '{"worktreePath":"/w/.wt/app/feat-1"}')`,
+    );
+    sql.exec(
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t2', 'p1', 'T2', '2026-01-09T00:00:00Z', NULL, '{"worktreePath":"/w/.wt/app/feat-2"}')`,
+    );
+    sql.exec(
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t3', 'p2', 'T3', NULL, NULL, '{"worktreePath":null}')`,
     );
     sql.exec("INSERT INTO orchestration_v2_projection_runs VALUES ('t3', 'running')");
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t4', 'p2', '2026-01-09T00:00:00Z', NULL, '{"worktreePath":null}')`,
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t4', 'p2', 'T4', '2026-01-09T00:00:00Z', NULL, '{"worktreePath":null}')`,
     );
     sql.exec(
-      `INSERT INTO orchestration_v2_projection_threads VALUES ('t5', 'p1', 'not a date', NULL, '{"worktreePath":"/w/.wt/app/bad"}')`,
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t5', 'p1', 'T5', 'not a date', NULL, '{"worktreePath":"/w/.wt/app/bad"}')`,
     );
 
     const refs = referencesFrom(sql);
@@ -53,6 +48,49 @@ describe("Workspace references from real SQLite projection tables", () => {
     expect(refs.released.get(".wt/app/feat-2")).toBe(Date.parse("2026-01-09T00:00:00Z"));
     expect(refs.released.get("gone")).toBe(Date.parse("2026-01-09T00:00:00Z"));
     expect(refs.released.has(".wt/app/bad")).toBe(false);
+  });
+
+  it("releases settled threads from workspaces while preserving Sessions and keeping live projects, unsettled/archived threads, and open runs held", () => {
+    const sql = t3Tables();
+    sql.exec("INSERT INTO projection_projects VALUES ('p1', 'App', '/w/app', '2026-01-01', NULL, NULL)");
+    // Settled worktree thread (completed weeks ago): unreferenced, not deleted, records settledAt in released.
+    sql.exec(
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-settled', 'p1', 'Settled', NULL, NULL, '{"worktreePath":"/w/.wt/app/old","settledOverride":"settled","settledAt":"2026-01-02T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z"}')`,
+    );
+    // Shared worktree: one settled thread + one unsettled (archived) thread -> stays held by the unsettled thread.
+    sql.exec(
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-shared-settled', 'p1', 'Shared settled', NULL, NULL, '{"worktreePath":"/w/.wt/app/shared","settledOverride":"settled","settledAt":"2026-01-03T00:00:00Z"}')`,
+    );
+    sql.exec(
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-shared-live', 'p1', 'Shared live', NULL, '2026-01-04T00:00:00Z', '{"worktreePath":"/w/.wt/app/shared","settledOverride":null,"settledAt":null}')`,
+    );
+    // Explicit active override wins even if a stale settledAt were present.
+    sql.exec(
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-active', 'p1', 'Active', NULL, NULL, '{"worktreePath":"/w/.wt/app/active","settledOverride":"active","settledAt":"2026-01-03T00:00:00Z"}')`,
+    );
+    // Settled thread with an open run still holds its worktree.
+    sql.exec(
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-running', 'p1', 'Running', NULL, NULL, '{"worktreePath":"/w/.wt/app/running","settledOverride":"settled","settledAt":"2026-01-03T00:00:00Z"}')`,
+    );
+    sql.exec("INSERT INTO orchestration_v2_projection_runs VALUES ('t-running', 'running')");
+
+    const refs = referencesFrom(sql);
+    // Live project still holds its project workspace; settled threads do not clutter it.
+    expect(refs.byWorkspace.get("app")).toEqual([
+      "project p1",
+      "thread t-shared-live (archived)",
+      "thread t-active",
+      "open run in thread t-running",
+    ]);
+    // Purely settled worktree is unreferenced, its Session is NOT marked deleted, and settledAt seeds `released`.
+    expect(refs.byWorkspace.has(".wt/app/old")).toBe(false);
+    expect(refs.deletedThreads.has(".wt/app/old")).toBe(false);
+    expect(refs.released.get(".wt/app/old")).toBe(Date.parse("2026-01-02T00:00:00Z"));
+    expect(refs.threadIds.has("t-settled")).toBe(true);
+    // Shared, active-override, and open-run worktrees stay referenced.
+    expect(refs.byWorkspace.get(".wt/app/shared")).toEqual(["thread t-shared-live (archived)"]);
+    expect(refs.byWorkspace.get(".wt/app/active")).toEqual(["thread t-active"]);
+    expect(refs.byWorkspace.get(".wt/app/running")).toEqual(["open run in thread t-running"]);
   });
 
   it("fails closed when a t3 table is missing or renamed so sweep never treats everything as unreferenced", () => {
@@ -163,6 +201,92 @@ describe("Sweep plan & Grace data-loss protection", () => {
     expect(
       plan(row({ createdAt: now - DAY, unreferencedSince: now - DAY }), false, { ...shortest, purgingSince: 0 }),
     ).toMatchObject({ action: "purge" });
+  });
+
+  it("exposes settled worktrees as purgeable with observation-time Grace, stale-mark protection (including backdated auto-settle), and zero Session loss", async () => {
+    const sql = t3Tables();
+    const settledOldIso = new Date(now - 30 * DAY).toISOString();
+    const resettledIso = new Date(now - DAY).toISOString();
+    sql.exec("INSERT INTO projection_projects VALUES ('p1', 'App', '/w/app', '2026-01-01T00:00:00Z', NULL, NULL)");
+    sql.exec(
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-old', 'p1', 'Old task', NULL, NULL, '{"worktreePath":"/w/.wt/app/old","settledOverride":"settled","settledAt":"${settledOldIso}","updatedAt":"${settledOldIso}"}')`,
+    );
+    // Auto-settlement can backdate settledAt to earlier activity while setting updatedAt to settlement time.
+    sql.exec(
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-resettled', 'p1', 'Reopened task', NULL, NULL, '{"worktreePath":"/w/.wt/app/resettled","settledOverride":"settled","settledAt":"${settledOldIso}","updatedAt":"${resettledIso}"}')`,
+    );
+    sql.exec(
+      `INSERT INTO orchestration_v2_projection_threads VALUES ('t-term', 'p1', 'Terminal task', NULL, NULL, '{"worktreePath":"/w/.wt/app/term","settledOverride":"settled","settledAt":"${settledOldIso}","updatedAt":"${settledOldIso}"}')`,
+    );
+
+    const rows = [
+      workspaceRecord({ id: "app", kind: "project", parent: null }),
+      // Settled 30d ago, never marked yet: must receive a full Grace from observation, never instant purge.
+      workspaceRecord({ id: ".wt/app/old", kind: "worktree", parent: "app", branch: "old", unreferencedSince: null }),
+      // Previously marked 8d ago, then reopened and re-settled 1d ago before Sweep cleared the stale mark.
+      workspaceRecord({
+        id: ".wt/app/resettled",
+        kind: "worktree",
+        parent: "app",
+        branch: "resettled",
+        unreferencedSince: now - 8 * DAY,
+      }),
+      // Settled thread, but still has an open Terminal.
+      workspaceRecord({ id: ".wt/app/term", kind: "worktree", parent: "app", branch: "term", unreferencedSince: null }),
+    ];
+    const deps = viewDeps(rows, { sql, terminals: { ".wt/app/term": 1 } });
+    const view = await workspacesView(deps, now);
+    const project = view.rows[0]!;
+    expect(project.status).toBe("in use");
+    expect(project.can.purge).toBe(false);
+
+    const oldWt = project.worktrees.find((wt) => wt.id === ".wt/app/old")!;
+    expect(oldWt).toMatchObject({
+      status: "unreferenced",
+      references: [],
+      sessions: 0,
+      purgeDue: null,
+      planned: { action: "mark-unreferenced", why: "nothing references it" },
+      can: { purge: true },
+    });
+
+    const resettledWt = project.worktrees.find((wt) => wt.id === ".wt/app/resettled")!;
+    expect(resettledWt).toMatchObject({
+      status: "unreferenced",
+      purgeDue: Date.parse(resettledIso) + grace,
+      planned: { action: "skip" },
+      can: { purge: true },
+    });
+
+    const termWt = project.worktrees.find((wt) => wt.id === ".wt/app/term")!;
+    expect(termWt).toMatchObject({
+      status: "in use",
+      references: ["1 open terminals"],
+      can: { purge: false },
+    });
+
+    // Manual purge succeeds on settled worktree alone (preserving the settled thread's Session) and refuses open terminal.
+    const planned = await planPurge(deps, ".wt/app/old", now);
+    expect(planned).toMatchObject({ ok: true, plan: { id: ".wt/app/old", sessions: 0, status: "unreferenced" } });
+    const purgedCalls: Array<{ id: string; deletedThreads: ReadonlyArray<{ readonly threadId: string }> }> = [];
+    const purged = await purgeNow(
+      {
+        ...deps,
+        purge: async (id, deletedThreads) => {
+          purgedCalls.push({ id, deletedThreads });
+          return { id, sessionsDestroyed: [], sessions: 0, destroyed: true };
+        },
+        restore: async () => undefined,
+        stop: async () => undefined,
+        audit: () => undefined,
+        now: () => now,
+      },
+      ".wt/app/old",
+      { force: false, actor: { caller: "owner" } },
+    );
+    expect(purged).toMatchObject({ ok: true, ids: [".wt/app/old"], sessions: 0 });
+    expect(purgedCalls).toEqual([{ id: ".wt/app/old", deletedThreads: [] }]);
+    expect(await planPurge(deps, ".wt/app/term", now)).toMatchObject({ ok: false, status: 409 });
   });
 });
 

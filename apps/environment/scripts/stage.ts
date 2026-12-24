@@ -40,6 +40,7 @@ import { buildAgentsWorker } from "../../agents/build.ts";
 import { isDurableObjectClassNotFound } from "./deploy-retry.ts";
 import { adminClient, ensureModelEndpoint } from "./lib/modelEndpoint.ts";
 import { allDeploySettings, deployPlan, devEnvNames, OPTIONAL_DEPLOY_SETTINGS } from "./lib/deployPlan.ts";
+import { isDockerUnavailableError } from "./lib/dockerPreflight.ts";
 import { ANTIGRAVITY_API_KEY_VAR, MODEL_ENDPOINT_VAR, type ModelEndpointSpecResult } from "./lib/modelEndpointSpec.ts";
 import { stageScript } from "./lib/stageScript.ts";
 
@@ -246,10 +247,13 @@ switch (command) {
       );
       process.exit(2);
     }
-    // alchemy builds the sandbox image with Docker (alchemy.run.ts); without a daemon the deploy fails minutes in.
-    if (spawnSync("docker", ["info"], { stdio: "ignore" }).status !== 0) {
-      console.error("t3flare: Docker isn't running: start it (e.g. `orb start`) and retry");
-      process.exit(2);
+    // Alchemy hashes `apps/sandbox-image/image/` in pure Node and plans `NOOP` without touching Docker when the
+    // Workspace image is unchanged; only report a Docker error if the deploy actually fails needing Docker.
+    const dockerBin = process.env.DOCKER_BIN || "docker";
+    if (spawnSync(dockerBin, ["info"], { stdio: "ignore" }).status !== 0) {
+      console.log(
+        "t3flare: Docker isn't running; continuing because Alchemy skips container builds when the Workspace image is unchanged",
+      );
     }
     // SPI-1175: what is bound and set up, decided before anything is built (lib/deployPlan.ts): the stage's Model endpoints
     // come from T3FLARE_MODEL_ENDPOINT, else a logged skip (the stage then starts in the setup state).
@@ -288,7 +292,14 @@ switch (command) {
     fs.rmSync(redirectUrisHandoffFile(stage), { force: true });
     const env = { ...stageSecrets(), ...plan.alchemyEnv };
     const attempt = await alchemy(["deploy"], env);
+    let lastOutput = attempt.output;
     let status = attempt.status;
+    if (status !== 0 && isDockerUnavailableError(lastOutput)) {
+      console.error(
+        "t3flare: Docker isn't running and this deploy needs to build the Workspace image: start Docker (e.g. `orb start`) and retry",
+      );
+      process.exit(2);
+    }
     // Only a brand-new stage fails this way: each Worker's Durable Object binding to a class in the other does not
     // exist yet (isDurableObjectClassNotFound). Deploy both once without the cross-Worker bindings, then again with
     // them. Any other failure exits as is: the first pass would unbind a live stage.
@@ -297,7 +308,20 @@ switch (command) {
         "t3flare: Durable Object class not found; retrying in two passes (the first without cross-Worker bindings)",
       );
       const first = await alchemy(["deploy"], { ...env, T3FLARE_DEPLOY_BOOTSTRAP: "1" });
-      status = first.status === 0 ? (await alchemy(["deploy"], env)).status : first.status;
+      if (first.status === 0) {
+        const second = await alchemy(["deploy"], env);
+        status = second.status;
+        lastOutput = second.output;
+      } else {
+        status = first.status;
+        lastOutput = first.output;
+      }
+      if (status !== 0 && isDockerUnavailableError(lastOutput)) {
+        console.error(
+          "t3flare: Docker isn't running and this deploy needs to build the Workspace image: start Docker (e.g. `orb start`) and retry",
+        );
+        process.exit(2);
+      }
     }
     if (status === 0 && !fs.existsSync(credentialsFile(stage))) {
       console.error(`t3flare: deployed, but ${path.relative(here, credentialsFile(stage))} was not written`);

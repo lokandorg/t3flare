@@ -17,7 +17,11 @@ import {
 } from "@t3flare/models/endpoints";
 import { endpointsOfApi } from "@t3flare/models/relay";
 import { CLIS } from "@t3flare/sandbox-image/clis";
-import { BUNDLED_CLAUDE_MODEL_CATALOG, resolveClaudeModelsForVersion } from "t3/src/provider/ClaudeModelCatalog.ts";
+import {
+  BUNDLED_CLAUDE_MODEL_CATALOG,
+  type ClaudeModelCatalog,
+  resolveClaudeModelsForVersion,
+} from "t3/src/provider/ClaudeModelCatalog.ts";
 
 import { type ClaudeRelay, isClaudeRelayEndpointSlug } from "../../agents/acpProfiles.ts";
 import { relayPickerModels, relayTextModel } from "./relayModels.ts";
@@ -28,6 +32,8 @@ export const CLAUDE_DIRECT_SUBPROVIDER = "Claude CLI sign-in";
 export interface ClaudeModelOptions {
   readonly directSignedIn?: boolean;
   readonly version?: string;
+  /** t3's model catalog as fetched last; the pinned t3's bundled one when absent. */
+  readonly catalog?: ClaudeModelCatalog;
 }
 
 /**
@@ -122,8 +128,9 @@ export const isClaudeRelayModel = (slug: string, endpoints: ModelEndpoints | und
 export const claudeDirectModels = (
   version: string = CLIS.claude.version,
   subProvider?: string,
+  catalog: ClaudeModelCatalog = BUNDLED_CLAUDE_MODEL_CATALOG,
 ): ReadonlyArray<ServerProviderModel> => {
-  const models = resolveClaudeModelsForVersion(BUNDLED_CLAUDE_MODEL_CATALOG, version);
+  const models = resolveClaudeModelsForVersion(catalog, version);
   const hasDefault = models.some((model) => model.isDefault === true);
   return models.map((model, index) => ({
     ...model,
@@ -132,9 +139,12 @@ export const claudeDirectModels = (
   }));
 };
 
-export const isClaudeVersionedModel = (slug: string, version: string = CLIS.claude.version): boolean =>
-  slug.startsWith("claude-") &&
-  resolveClaudeModelsForVersion(BUNDLED_CLAUDE_MODEL_CATALOG, version).some((model) => model.slug === slug);
+export const isClaudeVersionedModel = (
+  slug: string,
+  version: string = CLIS.claude.version,
+  catalog: ClaudeModelCatalog = BUNDLED_CLAUDE_MODEL_CATALOG,
+): boolean =>
+  slug.startsWith("claude-") && resolveClaudeModelsForVersion(catalog, version).some((model) => model.slug === slug);
 
 /**
  * Claude Code's model list:
@@ -148,7 +158,11 @@ export const claudeModelsOf = (
 ): ReadonlyArray<ServerProviderModel> => {
   const relay = relayPickerModels(claudeEndpoints(endpoints));
   if (options.directSignedIn !== true) return relay;
-  const direct = claudeDirectModels(options.version, relay.length > 0 ? CLAUDE_DIRECT_SUBPROVIDER : undefined);
+  const direct = claudeDirectModels(
+    options.version,
+    relay.length > 0 ? CLAUDE_DIRECT_SUBPROVIDER : undefined,
+    options.catalog,
+  );
   return [...direct, ...relay.map(({ isDefault: _drop, ...model }) => model)];
 };
 
@@ -169,7 +183,7 @@ export const claudeModelId = (
   if (options.directSignedIn === true) {
     if (slug === "default" || parseEndpointSlug(slug) === undefined) return slug;
     if (isRetiredSlug(slug)) {
-      const direct = claudeDirectModels(options.version);
+      const direct = claudeDirectModels(options.version, undefined, options.catalog);
       return direct.find((model) => model.isDefault)?.slug ?? direct[0]?.slug ?? "default";
     }
     return slug;

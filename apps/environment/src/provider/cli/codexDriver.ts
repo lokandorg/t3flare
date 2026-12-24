@@ -39,7 +39,7 @@ import { ServerConfig } from "t3/src/config.ts";
 import { environmentServices } from "../../agents/bindings.ts";
 import { traceProtocol } from "../../agents/processRouter.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
-import { runText } from "../textGeneration.ts";
+import { runText, withBranchNameFallback } from "../textGeneration.ts";
 import { cliMaintenance, cliVersionAdvisory } from "../../updates/cliUpdate.ts";
 import { readinessOf } from "../readiness.ts";
 import { noEndpointFor } from "../../agents/cliProfiles.ts";
@@ -294,9 +294,11 @@ export const CodexCliDriver: ProviderDriver<CodexSettings, CodexCliDriverEnv> = 
       orchestrationAdapter: wrapCliAdapter(adapter, { sessions }),
       // Pi Durable's text generation on the Model endpoints; a review guide's investigation runs `codex exec` read-only in
       // the checkout (G7).
-      textGeneration: TextGenerationOperations.fromRunner(
-        "CodexTextGeneration",
-        withCodexInvestigation(spawner, fileSystem, runText),
+      textGeneration: withBranchNameFallback(
+        TextGenerationOperations.fromRunner(
+          "CodexTextGeneration",
+          withCodexInvestigation(spawner, fileSystem, runText),
+        ),
       ),
     } satisfies ProviderInstance;
   }),

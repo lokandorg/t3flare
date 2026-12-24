@@ -148,25 +148,32 @@ export const branchNameOf = (message: string): string | undefined => {
   return words.length === 0 ? undefined : sanitizeBranchFragment(words.join("-"));
 };
 
-export const makePiDurableTextGeneration = (): ProviderTextGeneration => {
-  const base = TextGenerationOperations.fromRunner(
-    "PiDurableTextGeneration",
-    TextGenerationOperations.withoutInvestigation("Pi Durable", runText),
-  );
-  return {
-    generateTranscriptionPostProcessing: namingEndpoint(base.generateTranscriptionPostProcessing),
-    generateCommitMessage: namingEndpoint(base.generateCommitMessage),
-    generatePrContent: namingEndpoint(base.generatePrContent),
-    generateBranchName: (input) => {
+/** `generation`, naming branches from the message's own words while no Model endpoint is set up. */
+export const withBranchNameFallback = (generation: ProviderTextGeneration): ProviderTextGeneration => ({
+  ...generation,
+  generateBranchName: (input) =>
+    Effect.suspend(() => {
       const endpoints = environmentServices().modelEndpoints?.() ?? EMPTY_ENDPOINTS;
       // A custom naming is the owner's instructions to a model, which words alone cannot follow.
       const branch =
         endpoints.endpoints.length === 0 && input.naming?.mode !== "custom" ? branchNameOf(input.message) : undefined;
       return branch === undefined
-        ? namingEndpoint(base.generateBranchName)(input)
+        ? generation.generateBranchName(input)
         : Effect.succeed({ branch: formatGeneratedBranchName(branch, input.naming) });
-    },
+    }),
+});
+
+export const makePiDurableTextGeneration = (): ProviderTextGeneration => {
+  const base = TextGenerationOperations.fromRunner(
+    "PiDurableTextGeneration",
+    TextGenerationOperations.withoutInvestigation("Pi Durable", runText),
+  );
+  return withBranchNameFallback({
+    generateTranscriptionPostProcessing: namingEndpoint(base.generateTranscriptionPostProcessing),
+    generateCommitMessage: namingEndpoint(base.generateCommitMessage),
+    generatePrContent: namingEndpoint(base.generatePrContent),
+    generateBranchName: namingEndpoint(base.generateBranchName),
     generateThreadTitle: namingEndpoint(base.generateThreadTitle),
     generateReviewGuide: namingEndpoint(base.generateReviewGuide),
-  };
+  });
 };

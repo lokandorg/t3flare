@@ -45,3 +45,12 @@ thread wakes the sweep, which also runs on the earliest purge date
 ([ADR-0043](0043-the-grace-is-an-environment-setting-and-a-deletion-wakes-the-sweep.md)). The Owner purges, restores
 and runs the sweep on the Settings page, and an agent asks for a purge through the Settings server
 ([ADR-0044](0044-a-workspace-is-purged-by-the-owner-or-at-an-agents-asking-through-the-settings-server.md)).
+
+## Refinement (2026-12-24): a worktree starts at depth 1
+
+Supersedes "A full clone, seeded by a bundle" for a worktree of a project with a remote, unless it carries other refs or
+defers its checkout. The project answers the pushed commit `<ref>` sits on and bundles what is unpushed; the worktree
+fetches that commit and the tips of the default and upstream branches at depth 1, and checks out, in one command, so its
+files are saved once. The rest of the history (not the remote's other branches) is fetched on an alarm a minute later,
+and before a removal carries work home. Until then `git log`, `blame` and `merge-base` see one commit. A failure, or
+unpushed work on several pushed commits, takes the full clone.

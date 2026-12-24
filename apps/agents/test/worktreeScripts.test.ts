@@ -11,12 +11,16 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   carryInScript,
   carryOutScript,
+  DEEPEN_SCRIPT,
   parseBundleAnswer,
   parseCarryOut,
+  parseShallowSeed,
   parseTips,
   worktreeBundleScript,
   worktreeCloneScript,
   worktreeFinishScript,
+  worktreeShallowScript,
+  worktreeShallowSeedScript,
 } from "../src/workspace/worktreeScripts.ts";
 
 let dir: string;
@@ -214,5 +218,120 @@ describe("worktree provisioning & carry-home scripts", { timeout: 30_000 }, () =
     expect(git(worktree, "rev-parse refs/heads/t3code/moved/1-sub")).toBe(subCommit);
     expect(fs.existsSync(path.join(worktree, "a"))).toBe(false);
     expect(git(worktree, "for-each-ref refs/t3flare")).toBe("");
+  });
+});
+
+describe("shallow worktrees", { timeout: 30_000 }, () => {
+  const shallow = (project: string, remote: string, ref: string) => {
+    const bundle = path.join(dir, "project-tmp", "shallow.bundle");
+    const seeded = sh(project, worktreeShallowSeedScript({ ref, bundle }));
+    expect(seeded.code, seeded.stderr).toBe(0);
+    const { base, defaultBranch, upstream, ...answer } = parseShallowSeed(seeded.stdout);
+    if (base === null) return { answer, base, worktree: null };
+    const worktree = path.join(dir, "shallow-repo");
+    const source = { url: `file://${remote}`, base, defaultBranch, upstream };
+    const script = [
+      worktreeShallowScript({ repo: worktree, source, ref, helper: "", name: "t3flare", email: "t3flare@x" }),
+      worktreeFinishScript({
+        bundle: answer.bundled ? bundle : null,
+        ref,
+        commit: answer.commit!,
+        config: answer.config,
+      }),
+    ].join("\n");
+    const made = sh(dir, script);
+    expect(made.code, made.stderr).toBe(0);
+    return { answer, base, worktree };
+  };
+  const history = (remote: string) => {
+    const other = path.join(dir, "history");
+    git(dir, `clone -q ${remote} ${other}`);
+    for (const text of ["1", "2", "3"]) commit(other, "h", text);
+    git(other, "tag v1");
+    git(other, "push -q origin main v1");
+  };
+
+  it("fetches one commit, then the whole history, without moving a branch", () => {
+    const { remote, project } = remoteAndProject();
+    history(remote);
+    git(project, "pull -q");
+    git(project, "branch --track feature origin/main");
+    const { answer, worktree } = shallow(project, remote, "feature");
+    expect(answer.bundled).toBe(false);
+    expect(git(worktree!, "rev-list --count HEAD")).toBe("1");
+    expect(git(worktree!, "status --porcelain")).toBe("");
+    expect(git(worktree!, "rev-parse --abbrev-ref feature@{upstream}")).toBe("origin/main");
+    expect(git(worktree!, "rev-parse main origin/HEAD").split("\n")).toEqual([answer.commit, answer.commit]);
+
+    const local = commit(worktree!, "w", "w");
+    const refs = git(worktree!, "for-each-ref refs/heads refs/remotes");
+    const deepened = sh(worktree!, DEEPEN_SCRIPT);
+    expect(deepened.code, deepened.stderr).toBe(0);
+    expect(git(worktree!, "rev-parse HEAD")).toBe(local);
+    expect(git(worktree!, "rev-list --count HEAD")).toBe("5");
+    expect(git(worktree!, "rev-parse --is-shallow-repository")).toBe("false");
+    expect(git(worktree!, "for-each-ref refs/heads refs/remotes")).toBe(refs);
+    expect(git(worktree!, "tag")).toBe("v1");
+    expect(sh(worktree!, DEEPEN_SCRIPT).code).toBe(0);
+  });
+
+  it("carries unpushed commits, one that brings back a file only the older history holds included", () => {
+    const { remote, project } = remoteAndProject();
+    history(remote);
+    git(project, "pull -q");
+    git(project, "checkout -q -b local");
+    commit(project, "b", "b");
+    const head = commit(project, "h", "1");
+    const { answer, base, worktree } = shallow(project, remote, "local");
+    expect(answer.bundled).toBe(true);
+    expect(base).toBe(git(project, "rev-parse origin/main"));
+    expect(git(worktree!, "rev-parse HEAD")).toBe(head);
+    expect(fs.readFileSync(path.join(worktree!, "h"), "utf8")).toBe("1");
+    expect(git(worktree!, "for-each-ref refs/t3flare")).toBe("");
+    expect(git(project, "for-each-ref refs/t3flare")).toBe("");
+    git(worktree!, "fsck --connectivity-only");
+  });
+
+  it("starts at an older pushed commit the default branch has moved past", () => {
+    const { remote, project } = remoteAndProject();
+    history(remote);
+    git(project, "fetch -q");
+    const old = git(project, "rev-parse main");
+    const { answer, worktree } = shallow(project, remote, "main");
+    expect(answer.commit).toBe(old);
+    expect(git(worktree!, "rev-parse HEAD")).toBe(old);
+    expect(sh(worktree!, DEEPEN_SCRIPT).code).toBe(0);
+    expect(git(worktree!, "merge-base HEAD origin/main")).toBe(old);
+  });
+
+  it("asks for a full clone when unpushed work sits on several pushed commits or on none", () => {
+    const { remote, project } = remoteAndProject();
+    git(project, "checkout -q -b local");
+    commit(project, "b", "b");
+    history(remote);
+    git(project, "fetch -q");
+    git(project, "merge -q --no-edit origin/main");
+    expect(shallow(project, remote, "local").base).toBeNull();
+    git(project, "checkout -q --orphan alone");
+    git(project, "commit -q -m alone");
+    expect(shallow(project, remote, "alone").base).toBeNull();
+  });
+
+  it("carries work home from a worktree still shallow", () => {
+    const { remote, project } = remoteAndProject();
+    history(remote);
+    git(project, "pull -q");
+    git(project, "branch feature origin/main~1");
+    const { worktree } = shallow(project, remote, "feature");
+    const work = commit(worktree!, "f", "f");
+    const bundle = path.join(dir, "carry.bundle");
+    const tips = git(project, "for-each-ref --format='%(objectname)'").split("\n");
+    const out = sh(worktree!, carryOutScript({ projectTips: tips, bundle }));
+    expect(out.code, out.stderr).toBe(0);
+    const { carried, bundled } = parseCarryOut(out.stdout);
+    expect(bundled).toBe(true);
+    const home = sh(project, carryInScript({ bundle, dir: "feature", carried }));
+    expect(home.code, home.stderr).toBe(0);
+    expect(git(project, "rev-parse feature")).toBe(work);
   });
 });

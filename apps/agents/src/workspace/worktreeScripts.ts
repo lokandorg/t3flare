@@ -101,6 +101,120 @@ export const parseBundleAnswer = (
   };
 };
 
+/** What a shallow worktree fetches from the remote: `base`, and the branches it keeps as remote-tracking refs. */
+export interface ShallowSource {
+  readonly url: string;
+  readonly base: string;
+  readonly defaultBranch: string | null;
+  readonly upstream: string | null;
+}
+
+/**
+ * In the project's Container, for a shallow worktree: `ref`'s commit, `BASE` (the one pushed commit everything unpushed in
+ * `ref` sits on, or the commit itself), and a bundle of what is unpushed. No `BASE` when the unpushed commits sit on
+ * several pushed ones: a clone of depth 1 cannot hold them, so the caller makes a full clone.
+ */
+export const worktreeShallowSeedScript = (input: { readonly ref: string; readonly bundle: string }): string => {
+  const bundle = shellWord(input.bundle);
+  return [
+    "set -u",
+    'tmp_ref=""',
+    'cleanup() { [ -n "$tmp_ref" ] && git update-ref -d "$tmp_ref" 2>/dev/null || true; }',
+    "trap cleanup EXIT",
+    "trap 'cleanup; exit 130' INT",
+    "trap 'cleanup; exit 143' TERM",
+    `ref=${shellWord(input.ref)}`,
+    `commit=$(git rev-parse --verify --quiet "$ref^{commit}") || { echo "fatal: invalid reference: $ref" >&2; exit 128; }`,
+    `mkdir -p "$(dirname ${bundle})" && rm -f ${bundle}`,
+    `is_branch=0; git show-ref --verify --quiet "refs/heads/$ref" && is_branch=1`,
+    `unpushed=$(git rev-list --boundary "$commit" --not --remotes=origin) || exit 128`,
+    `base=$commit`,
+    `if [ -n "$unpushed" ]; then`,
+    `  base=$(printf '%s\n' "$unpushed" | sed -n 's/^-//p' | sort -u)`,
+    `  [ "$(printf '%s' "$base" | wc -w)" -eq 1 ] && ! printf '%s\n' "$unpushed" | grep -v '^-' | git rev-list --stdin --no-walk --max-parents=0 | grep -q . || base=""`,
+    `fi`,
+    `echo "COMMIT $commit"`,
+    `[ -n "$base" ] || exit 0`,
+    `if [ "$base" != "$commit" ]; then`,
+    `  if [ $is_branch = 1 ]; then seed="refs/heads/$ref"; else tmp_ref="refs/t3flare/wt-seed-$$"; git update-ref "$tmp_ref" "$commit" || exit 128; seed=$tmp_ref; fi`,
+    // A bitmap would leave out whatever the base's history holds, which a clone of depth 1 lacks.
+    `  git -c pack.useBitmaps=false bundle create --quiet ${bundle} "$seed" "^$base" >&2 || exit 128`,
+    `  echo BUNDLE`,
+    `fi`,
+    `echo "BASE $base"`,
+    `head=$(git symbolic-ref --quiet refs/remotes/origin/HEAD) && echo "DEFAULT \${head#refs/remotes/origin/}"`,
+    `if [ $is_branch = 1 ] && [ "$(git config "branch.$ref.remote")" = origin ]; then`,
+    `  up=$(git config "branch.$ref.merge"); up=\${up#refs/heads/}`,
+    `  [ -n "$up" ] && git show-ref --verify --quiet "refs/remotes/origin/$up" && echo "UPSTREAM $up"`,
+    `fi`,
+    `if [ $is_branch = 1 ]; then git config --get-regexp "^branch\\.$(printf '%s' "$ref" | sed 's/[.[\\*^$]/\\\\&/g')\\." | sed 's/^/CONFIG /'; fi`,
+    "exit 0",
+  ].join("\n");
+};
+
+export const parseShallowSeed = (
+  stdout: string,
+): ReturnType<typeof parseBundleAnswer> & {
+  readonly base: string | null;
+  readonly defaultBranch: string | null;
+  readonly upstream: string | null;
+} => {
+  const lines = stdout.split("\n");
+  const value = (name: string) => lines.find((line) => line.startsWith(`${name} `))?.slice(name.length + 1) ?? null;
+  const branch = (name: string | null) => (name !== null && isFullRefName(`refs/heads/${name}`) ? name : null);
+  const base = value("BASE");
+  return {
+    ...parseBundleAnswer(stdout),
+    base: base !== null && isObjectId(base) ? base : null,
+    defaultBranch: branch(value("DEFAULT")),
+    upstream: branch(value("UPSTREAM")),
+  };
+};
+
+/** In the worktree's Container, before `worktreeFinishScript`: a repo of depth 1 at `base`, as a clone would leave its refs. */
+export const worktreeShallowScript = (input: {
+  readonly repo: string;
+  readonly source: ShallowSource;
+  readonly ref: string;
+  readonly helper: string;
+  readonly name: string;
+  readonly email: string;
+}): string => {
+  const { url, base, defaultBranch, upstream } = input.source;
+  if (!isObjectId(base)) throw new Error(`t3flare: not a commit: ${base}`);
+  const branches = [...new Set([defaultBranch, upstream].filter((branch) => branch !== null))];
+  const refspecs = branches.map((branch) => shellWord(`+refs/heads/${branch}:refs/remotes/origin/${branch}`));
+  const main = defaultBranch === null ? null : shellWord(defaultBranch);
+  return [
+    "set -eu",
+    `rm -rf ${shellWord(input.repo)}`,
+    `git init -q ${shellWord(input.repo)}`,
+    `cd ${shellWord(input.repo)}`,
+    `git config credential.helper ${shellWord(input.helper)}`,
+    `git config user.name ${shellWord(input.name)}`,
+    `git config user.email ${shellWord(input.email)}`,
+    `git remote add origin ${shellWord(url)}`,
+    `git -c credential.helper= -c ${shellWord(`credential.helper=${input.helper}`)} fetch --quiet --depth=1 --no-tags origin ${[base, ...refspecs].join(" ")}`,
+    ...(main === null ? [] : [`git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/${main}`]),
+    // A clone makes the default branch locally too.
+    ...(main === null || defaultBranch === input.ref
+      ? []
+      : [
+          `git update-ref refs/heads/${main} refs/remotes/origin/${main}`,
+          `git config branch.${main}.remote origin`,
+          `git config branch.${main}.merge refs/heads/${main}`,
+        ]),
+  ].join("\n");
+};
+
+/** In a shallow worktree's Container: the history its first fetch left out. Nothing to do once the repo is complete. */
+export const DEEPEN_SCRIPT = [
+  `shallow="$(git rev-parse --git-dir)/shallow"`,
+  `[ -s "$shallow" ] || exit 0`,
+  // The shallow commits themselves, so no branch moves under the agent.
+  `git fetch --quiet --unshallow --tags --no-write-fetch-head --no-auto-gc origin $(cat "$shallow")`,
+].join("\n");
+
 /** In the worktree's Container: fetch the bundle (when there is one), check `ref` out at `commit`, copy the branch config; prints HEAD. */
 export const worktreeFinishScript = (input: {
   readonly bundle: string | null;
@@ -170,6 +284,8 @@ export const carryOutScript = (input: {
   return [
     "set -u",
     `mkdir -p "$(dirname ${bundle})" && rm -f ${bundle}`,
+    // A bundle made from a shallow repo would lack history its project may not have.
+    `( ${DEEPEN_SCRIPT} ) >&2 || true`,
     `[ -n "$(git status --porcelain --untracked-files=normal 2>/dev/null | head -c 4096)" ] && echo DIRTY`,
     `tips=${shellWord(input.projectTips.filter(isObjectId).join(" "))}`,
     `have=""; for t in $tips; do git cat-file -e "$t^{commit}" 2>/dev/null && have="$have $t"; done`,

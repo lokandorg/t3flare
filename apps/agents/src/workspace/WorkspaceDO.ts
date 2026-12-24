@@ -233,9 +233,14 @@ import {
   parseBundleAnswer,
   parseCarryOut,
   parseTips,
+  DEEPEN_SCRIPT,
+  parseShallowSeed,
+  type ShallowSource,
   worktreeBundleScript,
   worktreeCloneScript,
   worktreeFinishScript,
+  worktreeShallowScript,
+  worktreeShallowSeedScript,
 } from "./worktreeScripts.ts";
 import {
   CONTAINER_BACKEND,
@@ -411,6 +416,11 @@ const TERMINAL_EXPIRE_EVERY_MS = 15_000;
 const LAST_CAPTURE_KEY = "t3flare:last-capture";
 /** While a worktree is being made: its project's submodule paths (`#containerPatterns`). */
 const SUBMODULE_HINT_KEY = "t3flare:submodule-hint";
+/** Set while a worktree's history is still to be fetched (`DEEPEN_SCRIPT`): when it was made, and the tries that failed. */
+const SHALLOW_KEY = "t3flare:shallow";
+/** How long after a shallow checkout its history is fetched: past the agent's own start, which it would delay. */
+const DEEPEN_AFTER_MS = 60_000;
+const DEEPEN_TRIES = 5;
 /** Where Environment skills were mounted before #362 (SPI-1148's flat mount): a root no Workspace defines since. */
 const LEGACY_SKILLS_MOUNT = "/workspace/.agents/skills";
 /** Durable state of the legacy mount sweep (#362): `"pending"` while in flight, `"done"` (or legacy `true`) once swept. */
@@ -2737,14 +2747,7 @@ export class WorkspaceDO extends ContainerHost {
   // Worktree Workspaces (step 2b, plan section 3.2): a full clone of the project's remote, seeded with the commits only
   // the project has by a git bundle, read straight from the project's object.
 
-  /** Step 1, in the worktree's object: a fresh clone without checkout (or `git init` with no remote); answers its tips. */
-  async worktreeClone(input: {
-    readonly id: string;
-    readonly url: string | null;
-    readonly parent?: string;
-    /** The clone time limit (`cloneMinutes`), carried by the Environment DO. */
-    readonly timeoutMs?: number;
-  }): Promise<{ readonly ok: boolean; readonly tips: ReadonlyArray<string>; readonly error?: string }> {
+  async #prepareWorktree(input: { readonly id: string; readonly parent?: string }): Promise<void> {
     this.#revive();
     this.#rememberId(input.id);
     // A Container left by an earlier attempt starts again: its submodules' directories are mounts that the clone's
@@ -2759,6 +2762,87 @@ export class WorkspaceDO extends ContainerHost {
             .readText(`${REPO_ROOT}/.gitmodules`)
             .catch(() => null);
     this.ctx.storage.kv.put(SUBMODULE_HINT_KEY, projectModules === null ? [] : submodulePaths(projectModules));
+  }
+
+  /** Starts the worktree's Container while the project answers `worktreeShallowSeed`; `worktreeFinish` then fills it. */
+  async worktreeWarm(input: { readonly id: string; readonly parent: string }): Promise<void> {
+    await this.#prepareWorktree(input);
+    await this.exec({ script: "true", cwd: "/workspace" });
+  }
+
+  /** In the project's object: what a shallow worktree of `ref` fetches from the remote, and a bundle of the rest. */
+  async worktreeShallowSeed(input: {
+    readonly ref: string;
+    readonly name: string;
+    /** The checkpoint time limit (`checkpointMinutes`), carried by the Environment DO. */
+    readonly timeoutMs?: number;
+  }): Promise<
+    | {
+        readonly ok: true;
+        readonly commit: string;
+        readonly bundle: string | null;
+        readonly config: ReadonlyArray<string>;
+        readonly source: Omit<ShallowSource, "url">;
+      }
+    | { readonly ok: false; readonly error: string }
+  > {
+    this.#alive();
+    const bundle = `${HARNESS_ROOT}/tmp/wt-${input.name.replace(/[^A-Za-z0-9-]/g, "")}.bundle`;
+    const result = await this.exec({
+      script: worktreeShallowSeedScript({ ref: input.ref, bundle }),
+      cwd: REPO_ROOT,
+      ...checkpointLimit(input.timeoutMs),
+    });
+    if (result.exitCode !== 0) return { ok: false, error: result.stderr };
+    const { commit, base, bundled, config, defaultBranch, upstream } = parseShallowSeed(result.stdout);
+    if (commit === null) return { ok: false, error: `no commit for ${input.ref}` };
+    if (base === null) return { ok: false, error: "no single pushed commit to start from" };
+    return { ok: true, commit, bundle: bundled ? bundle : null, config, source: { base, defaultBranch, upstream } };
+  }
+
+  #deepening = false;
+
+  /** Fetches a shallow worktree's history once its agent has started; a failure is tried again on a later alarm. */
+  #deepenLater(): void {
+    const shallow = this.ctx.storage.kv.get<{ readonly at: number; readonly tries: number }>(SHALLOW_KEY);
+    if (shallow === undefined || this.#deepening || Date.now() - shallow.at < DEEPEN_AFTER_MS) return;
+    this.#deepening = true;
+    const failed = (error: string) => {
+      const tries = shallow.tries + 1;
+      if (tries >= DEEPEN_TRIES) this.ctx.storage.kv.delete(SHALLOW_KEY);
+      else this.ctx.storage.kv.put(SHALLOW_KEY, { ...shallow, tries });
+      console.warn(
+        JSON.stringify({ t3flare: "worktree-deepen-failed", workspace: this.#workspaceId() ?? null, tries, error }),
+      );
+    };
+    this.ctx.waitUntil(
+      this.exec({ script: DEEPEN_SCRIPT, cwd: REPO_ROOT, ...cloneLimit(undefined) })
+        .then(
+          (result) => {
+            if (result.exitCode !== 0) return failed(result.stderr.slice(0, 500));
+            this.ctx.storage.kv.delete(SHALLOW_KEY);
+            console.log(
+              JSON.stringify({ t3flare: "worktree-deepened", workspace: this.#workspaceId() ?? null, ms: result.ms }),
+            );
+          },
+          (error: unknown) => failed(describeFailure(error)),
+        )
+        .finally(() => {
+          this.#deepening = false;
+        }),
+    );
+  }
+
+  /** Step 1, in the worktree's object: a fresh clone without checkout (or `git init` with no remote); answers its tips. */
+  async worktreeClone(input: {
+    readonly id: string;
+    readonly url: string | null;
+    readonly parent?: string;
+    /** The clone time limit (`cloneMinutes`), carried by the Environment DO. */
+    readonly timeoutMs?: number;
+  }): Promise<{ readonly ok: boolean; readonly tips: ReadonlyArray<string>; readonly error?: string }> {
+    await this.#prepareWorktree(input);
+    this.ctx.storage.kv.delete(SHALLOW_KEY);
     const script = worktreeCloneScript({
       repo: REPO_ROOT,
       url: input.url,
@@ -2849,6 +2933,8 @@ export class WorkspaceDO extends ContainerHost {
   async worktreeFinish(input: {
     readonly parent: string;
     readonly bundle: string | null;
+    /** Makes the repo first, at depth 1, in the same command: the files are saved once. */
+    readonly shallow?: ShallowSource;
     readonly ref: string;
     readonly commit: string;
     readonly config: ReadonlyArray<string>;
@@ -2865,7 +2951,7 @@ export class WorkspaceDO extends ContainerHost {
       const copied = await this.#copyFrom(input.parent, input.bundle, local);
       if (copied !== undefined) return { ok: false, error: `the project's bundle could not be copied: ${copied}` };
     }
-    const script = worktreeFinishScript({
+    const finish = worktreeFinishScript({
       bundle: local,
       ref: input.ref,
       commit: input.commit,
@@ -2874,11 +2960,27 @@ export class WorkspaceDO extends ContainerHost {
       ...(input.noCheckout === undefined ? {} : { noCheckout: input.noCheckout }),
       ...(input.carryBranches === undefined ? {} : { carryBranches: input.carryBranches }),
     });
+    const script =
+      input.shallow === undefined
+        ? finish
+        : `${worktreeShallowScript({
+            repo: REPO_ROOT,
+            source: input.shallow,
+            ref: input.ref,
+            helper: CREDENTIAL_HELPER,
+            name: this.env.T3FLARE_GIT_NAME ?? "t3flare",
+            email: this.env.T3FLARE_GIT_EMAIL ?? "t3flare@users.noreply.github.com",
+          })}\n${finish}`;
     try {
-      const result = await this.exec({ script, cwd: REPO_ROOT, ...cloneLimit(input.timeoutMs, "worktree checkout") });
+      const result = await this.exec({
+        script,
+        cwd: input.shallow === undefined ? REPO_ROOT : "/workspace",
+        ...cloneLimit(input.timeoutMs, "worktree checkout"),
+      });
       const head = result.stdout.trim().split("\n").at(-1) ?? "";
       if (result.exitCode !== 0) return { ok: false, error: result.stderr };
       if (head !== input.commit) return { ok: false, error: `HEAD is ${head}, not ${input.commit}` };
+      if (input.shallow !== undefined) this.ctx.storage.kv.put(SHALLOW_KEY, { at: Date.now(), tries: 0 });
       // In the background, as after a clone.
       this.ctx.waitUntil(this.#prime().catch(() => undefined));
       // Remove the seed bundle from the parent project's VFS now that the worktree has fetched it.
@@ -3630,6 +3732,7 @@ export class WorkspaceDO extends ContainerHost {
       await this.stopContainer();
       return;
     }
+    this.#deepenLater();
     this.#compactor.maybeCompactOnline();
     // A step whose exec failed, or that never ran (only passive reads connected), runs here, not awaited, whoever
     // calls next (ADR-0032's Global mise config refinement, ADR-0047 §7).

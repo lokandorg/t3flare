@@ -199,6 +199,21 @@ export interface WorkspaceRpc {
     readonly name: string;
     readonly text?: string;
   }): Promise<{ readonly path: string } | { readonly missing: true } | { readonly refused: string }>;
+  worktreeWarm(input: { readonly id: string; readonly parent: string }): Promise<void>;
+  worktreeShallowSeed(input: { readonly ref: string; readonly name: string; readonly timeoutMs?: number }): Promise<
+    | {
+        readonly ok: true;
+        readonly commit: string;
+        readonly bundle: string | null;
+        readonly config: ReadonlyArray<string>;
+        readonly source: {
+          readonly base: string;
+          readonly defaultBranch: string | null;
+          readonly upstream: string | null;
+        };
+      }
+    | { readonly ok: false; readonly error: string }
+  >;
   worktreeClone(input: {
     readonly id: string;
     readonly url: string | null;
@@ -223,6 +238,12 @@ export interface WorkspaceRpc {
   worktreeFinish(input: {
     readonly parent: string;
     readonly bundle: string | null;
+    readonly shallow?: {
+      readonly url: string;
+      readonly base: string;
+      readonly defaultBranch: string | null;
+      readonly upstream: string | null;
+    };
     readonly ref: string;
     readonly commit: string;
     readonly config: ReadonlyArray<string>;

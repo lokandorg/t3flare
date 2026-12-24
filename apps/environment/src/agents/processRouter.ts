@@ -580,45 +580,83 @@ const worktreeAdd = async (
   };
   try {
     const worktree = workspaceRpc(id);
-    // Each step carries the clone or checkpoint time limit as stored now (SPI-1324).
-    const cloned = await step("clone", () =>
-      worktree.worktreeClone({ id, url: parent.cloneUrl, parent: parent.id, timeoutMs: cloneMsNow() }),
-    );
-    if (!cloned.ok) return failed(`clone: ${cloned.error ?? "failed"}`);
     const name = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(id)))]
       .slice(0, 8)
       .map((byte) => byte.toString(16).padStart(2, "0"))
       .join("");
     const projectRpc = workspaceRpc(parent.id);
-    const bundled = await step("bundle", () =>
-      projectRpc.worktreeBundle({
-        ref,
-        tips: cloned.tips,
-        name,
-        ...(extraRefs.length > 0 ? { extraRefs } : {}),
-        timeoutMs: checkpointMsNow(),
-      }),
-    );
-    if (!bundled.ok || bundled.commit === undefined) {
-      const raw = `bundle: ${bundled.error ?? "failed"}`;
-      return explainHeldBase(parent.id, ref, failed(raw), raw);
-    }
-    const finished = await step("checkout", () =>
-      worktree.worktreeFinish({
-        parent: parent.id,
-        bundle: bundled.bundle ?? null,
-        ref,
-        commit: bundled.commit!,
-        config: bundled.config ?? [],
-        ...(command.detach ? { detach: true } : {}),
-        ...(command.noCheckout ? { noCheckout: true } : {}),
-        ...(carryBranches.length > 0 ? { carryBranches } : {}),
-        timeoutMs: cloneMsNow(),
-      }),
-    );
-    if (bundled.bundle)
-      await projectRpc.fs({ op: "remove", path: bundled.bundle, options: { force: true } }).catch(() => undefined);
-    if (!finished.ok) return failed(`checkout: ${finished.error ?? "failed"}`);
+    type Made = { readonly commit: string; readonly bundled: boolean };
+    /** The commit alone, its history fetched later (`#deepenLater`); undefined when it takes a full clone. */
+    const shallow = async (url: string): Promise<Made | undefined> => {
+      try {
+        const [seed] = await step("prepare", () =>
+          Promise.all([
+            projectRpc.worktreeShallowSeed({ ref, name, timeoutMs: checkpointMsNow() }),
+            worktree.worktreeWarm({ id, parent: parent.id }),
+          ]),
+        );
+        if (!seed.ok) throw new Error(seed.error);
+        const finished = await step("shallow", () =>
+          worktree.worktreeFinish({
+            parent: parent.id,
+            bundle: seed.bundle,
+            shallow: { url, ...seed.source },
+            ref,
+            commit: seed.commit,
+            config: seed.config,
+            ...(command.detach ? { detach: true } : {}),
+            timeoutMs: cloneMsNow(),
+          }),
+        );
+        if (!finished.ok) throw new Error(finished.error ?? "failed");
+        return { commit: seed.commit, bundled: seed.bundle !== null };
+      } catch (error) {
+        const reason = redactTokens(describeFailure(error));
+        console.warn(JSON.stringify({ t3flare: "worktree-shallow-fallback", id, reason, timings }));
+        return undefined;
+      }
+    };
+    const full = async (): Promise<Made | Answer> => {
+      // Each step carries the clone or checkpoint time limit as stored now (SPI-1324).
+      const cloned = await step("clone", () =>
+        worktree.worktreeClone({ id, url: parent.cloneUrl, parent: parent.id, timeoutMs: cloneMsNow() }),
+      );
+      if (!cloned.ok) return failed(`clone: ${cloned.error ?? "failed"}`);
+      const bundled = await step("bundle", () =>
+        projectRpc.worktreeBundle({
+          ref,
+          tips: cloned.tips,
+          name,
+          ...(extraRefs.length > 0 ? { extraRefs } : {}),
+          timeoutMs: checkpointMsNow(),
+        }),
+      );
+      if (!bundled.ok || bundled.commit === undefined) {
+        const raw = `bundle: ${bundled.error ?? "failed"}`;
+        return explainHeldBase(parent.id, ref, failed(raw), raw);
+      }
+      const finished = await step("checkout", () =>
+        worktree.worktreeFinish({
+          parent: parent.id,
+          bundle: bundled.bundle ?? null,
+          ref,
+          commit: bundled.commit!,
+          config: bundled.config ?? [],
+          ...(command.detach ? { detach: true } : {}),
+          ...(command.noCheckout ? { noCheckout: true } : {}),
+          ...(carryBranches.length > 0 ? { carryBranches } : {}),
+          timeoutMs: cloneMsNow(),
+        }),
+      );
+      if (bundled.bundle)
+        await projectRpc.fs({ op: "remove", path: bundled.bundle, options: { force: true } }).catch(() => undefined);
+      if (!finished.ok) return failed(`checkout: ${finished.error ?? "failed"}`);
+      return { commit: bundled.commit, bundled: bundled.bundle !== null && bundled.bundle !== undefined };
+    };
+    const canShallow = extraRefs.length === 0 && !command.noCheckout;
+    const made =
+      (parent.cloneUrl !== null && canShallow ? await shallow(parent.cloneUrl) : undefined) ?? (await full());
+    if (!("commit" in made)) return made;
     // The project-root view (plan section 4.2): the project's untracked files, for setup scripts' `$T3CODE_PROJECT_ROOT`.
     const view = await step("projectRoot", () => worktree.seedProjectRoot({ parent: parent.id })).catch(
       (error: unknown) => ({ error: describeFailure(error) }),
@@ -628,14 +666,14 @@ const worktreeAdd = async (
     const detail = JSON.stringify({
       ...timings,
       totalMs: Date.now() - started,
-      bundled: bundled.bundle !== null && bundled.bundle !== undefined,
+      bundled: made.bundled,
       projectRoot: view,
     });
     console.log(JSON.stringify({ t3flare: "worktree-ready", id, detail }));
     return {
       exitCode: 0,
       stdout: "",
-      stderr: `Preparing worktree (${command.detach ? "detached HEAD" : `checking out '${ref}'`})\nHEAD is now at ${bundled.commit.slice(0, 7)}\n`,
+      stderr: `Preparing worktree (${command.detach ? "detached HEAD" : `checking out '${ref}'`})\nHEAD is now at ${made.commit.slice(0, 7)}\n`,
       route: "worktree",
       detail,
     };

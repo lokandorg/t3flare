@@ -82,6 +82,15 @@ import { purgeNow, restore, stop, type ActionOutcome, type WorkspacesApi } from 
 import { confirmNameOf, sweepPreview, workspacesView } from "../agents/workspaceView.ts";
 import { isChangeId } from "../settings/changes.ts";
 import { clientNameOf, isOwnerMode, type OwnerClients } from "../settings/clients.ts";
+import {
+  isRedirectUrisDeployInFlight,
+  NO_REDIRECT_URI_DISPATCH,
+  type RedirectUrisApi,
+  type RedirectUrisDeployRecord,
+  redirectUrisViewOf,
+  sameRedirectUriList,
+  validateRedirectUris,
+} from "../settings/redirectUris.ts";
 import { type Answerer, type ChangesApi, openChangeSummary } from "../settings/openChanges.ts";
 import type { OutOfBandConflict } from "../settings/scope.ts";
 import { renderChangePage, renderGonePage } from "./changePage.ts";
@@ -148,6 +157,8 @@ export interface HarnessDeps {
   readonly clients?: OwnerClients;
   /** The Owner-client endpoint's URL, when it is deployed (ADR-0036): what the owner adds to his clients. */
   readonly ownerEndpoint?: string;
+  /** The Owner-client redirect URIs (ADR-0053): seeded in DO KV, edited here alone, synced at deploy time. */
+  readonly redirectUris?: RedirectUrisApi;
   /** A change moved the Grace (ADR-0043 §5): the Environment DO brings the Sweep forward. */
   readonly sweepSettingsChanged?: () => void;
   /** A change moved what a Base build is made from (ADR-0047 §5): the Environment DO pokes the Builder. */
@@ -166,6 +177,8 @@ export const WORKSPACES_API_PATH = `${SETTINGS_PAGE_PATH}/api/workspaces`;
 const WORKSPACES_ACTIONS = ["/purge", "/restore", "/stop", "/sweep"] as const;
 
 export const CLIENTS_API_PATH = `${SETTINGS_PAGE_PATH}/api/mcp/clients`;
+export const REDIRECT_URIS_API_PATH = `${SETTINGS_PAGE_PATH}/api/mcp/redirect-uris`;
+export const REDIRECT_URIS_APPLIED_API_PATH = `${REDIRECT_URIS_API_PATH}/applied`;
 
 /** The Owner's Rebuild of the Base snapshot (SPI-1332). */
 export const REBUILD_BASE_PATH = `${SETTINGS_PAGE_PATH}/api/base/rebuild`;
@@ -438,6 +451,7 @@ const renderRoute = async (slug: SettingsSlug, deps: HarnessDeps): Promise<strin
                 viewer: subject,
               },
             }),
+        ...(deps.redirectUris === undefined ? {} : { redirectUris: await redirectUrisViewOf(deps.redirectUris) }),
       });
     case "audit":
       return renderAuditPage(meta, auditOfPage(auditData!));
@@ -558,6 +572,8 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
       });
     }
     if (path === CLIENTS_API_PATH && deps.clients !== undefined) return json({ clients: deps.clients.list() });
+    if (path === REDIRECT_URIS_API_PATH && deps.redirectUris !== undefined)
+      return json(await redirectUrisViewOf(deps.redirectUris, { settle: deps.caller.kind !== "service-token" }));
     if (path.startsWith(WORKSPACES_API_PATH) && deps.workspaces !== undefined) {
       const workspaces = deps.workspaces;
       try {
@@ -601,6 +617,8 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
       ? path.slice(`${CHANGES_API_PATH}/`.length)
       : undefined;
   const clientsRoute = path === CLIENTS_API_PATH && deps.clients !== undefined;
+  const redirectUrisRoute = path === REDIRECT_URIS_API_PATH && deps.redirectUris !== undefined;
+  const redirectUrisAppliedRoute = path === REDIRECT_URIS_APPLIED_API_PATH && deps.redirectUris !== undefined;
   const workspacesRoute =
     deps.workspaces === undefined
       ? undefined
@@ -614,6 +632,8 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     !approveAllRoute &&
     changeRoute === undefined &&
     !clientsRoute &&
+    !redirectUrisRoute &&
+    !redirectUrisAppliedRoute &&
     workspacesRoute === undefined &&
     !rebuildRoute &&
     !testRoute
@@ -630,6 +650,10 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
   if (changeRoute !== undefined && deps.changes !== undefined)
     return answerChange(deps.changes, changeRoute, await bodyOf(request), deps.caller);
   if (clientsRoute && deps.clients !== undefined) return changeClient(deps, deps.clients, await bodyOf(request));
+  if (redirectUrisRoute && deps.redirectUris !== undefined)
+    return changeRedirectUris(deps, deps.redirectUris, await bodyOf(request));
+  if (redirectUrisAppliedRoute && deps.redirectUris !== undefined)
+    return markRedirectUrisApplied(deps, deps.redirectUris, await bodyOf(request));
   if (rebuildRoute && deps.rebuildBase !== undefined) {
     // Free (ADR-0047 §5): it builds the settings already saved, a build under way goes on.
     try {
@@ -892,6 +916,143 @@ const changeClient = (
     return refused(404, "no such client: a client is listed at its first request to the Owner-client endpoint");
   if (before !== mode) audit("client-mode", { mode: before }, { mode });
   return json({ key, clientName, mode });
+};
+
+/**
+ * Owner-client redirect URIs saved or deployed (ADR-0053): strictly Settings page / admin API only, audited under
+ * `owner-clients`, with integer `expectedRevision` optimistic concurrency and single in-flight CI deploy protection.
+ */
+const changeRedirectUris = async (
+  deps: HarnessDeps,
+  api: RedirectUrisApi,
+  body: Record<string, unknown> | undefined,
+): Promise<Response> => {
+  const expectedRevision = body?.expectedRevision;
+  if (typeof expectedRevision !== "number" || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+    return refused(400, "expectedRevision must be a non-negative integer");
+  }
+  // Settle any in-flight deploy first so a finished run does not block the next save or retry.
+  await api.deployer.settle().catch(() => undefined);
+  // Re-read synchronously after the await so concurrent POSTs cannot slip past the single-deploy lock.
+  const existingDeploy = api.deployer.record();
+  if (isRedirectUrisDeployInFlight(existingDeploy)) {
+    return json(
+      {
+        error: `A redirect URI deploy is already in progress${existingDeploy.run === null ? "" : `: ${existingDeploy.run.url}`}.`,
+        state: await redirectUrisViewOf(api, { settle: false, deploy: existingDeploy }),
+      },
+      409,
+    );
+  }
+  const audit = (action: string, before: unknown, after: unknown) =>
+    deps.store.audit({
+      at: deps.now?.() ?? Date.now(),
+      entity: "owner-clients",
+      ...actorOf(deps),
+      action,
+      target: "redirect-uris",
+      ...(before === undefined ? {} : { before }),
+      after,
+    });
+
+  if (body?.action === "deploy") {
+    const current = api.store.load();
+    if (expectedRevision !== current.revision) {
+      return json(
+        {
+          error: `Redirect URIs moved to revision ${current.revision}; reload and try again.`,
+          state: await redirectUrisViewOf(api, { settle: false, deploy: existingDeploy }),
+        },
+        409,
+      );
+    }
+    if (!api.deployer.configured) return refused(400, NO_REDIRECT_URI_DISPATCH);
+    const deploy = await api.deployer.dispatch(current.revision);
+    const dispatched = deploy.outcome === null;
+    audit("redirect-uris-deploy", undefined, {
+      revision: current.revision,
+      uris: current.uris,
+      deployId: deploy.id,
+      dispatched,
+    });
+    return json({ ...(await redirectUrisViewOf(api, { settle: false, deploy })), dispatched });
+  }
+
+  const validated = validateRedirectUris(body?.uris);
+  if (!validated.ok) return refused(400, validated.error);
+  const current = api.store.load();
+  if (
+    expectedRevision === current.revision &&
+    current.revision === current.appliedRevision &&
+    sameRedirectUriList(validated.uris, current.uris)
+  ) {
+    return json({ ...(await redirectUrisViewOf(api, { settle: false, deploy: existingDeploy })), dispatched: false });
+  }
+  const saved = api.store.save(validated.uris, expectedRevision);
+  if (!saved.ok) {
+    if (saved.kind === "too_large") return refused(400, saved.error);
+    return json(
+      {
+        error: `Redirect URIs moved to revision ${saved.current.revision}; reload and try again.`,
+        state: await redirectUrisViewOf(api, { settle: false, deploy: existingDeploy }),
+      },
+      409,
+    );
+  }
+  let deploy: RedirectUrisDeployRecord | undefined = existingDeploy;
+  let deployId: string | null = null;
+  let dispatched = false;
+  if (api.deployer.configured) {
+    const started = await api.deployer.dispatch(saved.state.revision);
+    deploy = started;
+    deployId = started.id;
+    dispatched = started.outcome === null;
+  }
+  audit(
+    "redirect-uris-save",
+    { revision: saved.previous.revision, uris: saved.previous.uris },
+    {
+      revision: saved.state.revision,
+      uris: saved.state.uris,
+      ...(deployId === null ? {} : { deployId, dispatched }),
+    },
+  );
+  return json({ ...(await redirectUrisViewOf(api, { settle: false, deploy })), dispatched });
+};
+
+/**
+ * Post-deploy confirmation from `stage.ts` (ADR-0053): strictly service-token only, advances `appliedRevision` and
+ * `appliedUris` monotonically without modifying `uris` or `revision`.
+ */
+const markRedirectUrisApplied = (
+  deps: HarnessDeps,
+  api: RedirectUrisApi,
+  body: Record<string, unknown> | undefined,
+): Response => {
+  if (deps.caller.kind !== "service-token") {
+    return refused(403, "only the stage deploy service token may mark redirect URIs applied");
+  }
+  const revision = body?.revision;
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
+    return refused(400, "revision must be a non-negative integer");
+  }
+  const validated = validateRedirectUris(body?.uris);
+  if (!validated.ok) return refused(400, validated.error);
+  const previous = api.store.load();
+  const result = api.store.markApplied(revision, validated.uris);
+  if (!result.ok) return refused(400, result.error);
+  if (result.changed) {
+    deps.store.audit({
+      at: deps.now?.() ?? Date.now(),
+      entity: "owner-clients",
+      ...actorOf(deps),
+      action: "redirect-uris-applied",
+      target: "redirect-uris",
+      before: { appliedRevision: previous.appliedRevision, appliedUris: previous.appliedUris },
+      after: { appliedRevision: result.state.appliedRevision, appliedUris: result.state.appliedUris },
+    });
+  }
+  return json({ appliedRevision: result.state.appliedRevision, appliedUris: result.state.appliedUris });
 };
 
 /**

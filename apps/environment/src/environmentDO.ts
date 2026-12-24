@@ -63,8 +63,8 @@ import { type CredentialBroker, credentialBroker } from "./credentials/broker.ts
 import { type CliSignInStore, cliSignInStore } from "./credentials/cliSignIn.ts";
 import { REPOSITORY_LOOKUP_GITHUB_PERMISSIONS } from "@t3flare/github-app/permissions";
 import { cliOverridesChanged, cliOverridesStore, type CliOverridesStore } from "./updates/cliOverrides.ts";
-import { resolveBinaryCliRelease } from "./updates/binaryRelease.ts";
 import { inPlaceCliUpdater, type InPlaceCliUpdater } from "./updates/inPlaceCliUpdate.ts";
+import { resolveCliRelease } from "./updates/npmRelease.ts";
 import { updateRepoOf } from "./updates/actions.ts";
 import { chatgptSignIn } from "./credentials/chatgpt.ts";
 import { copilotSignIn } from "./credentials/copilot.ts";
@@ -826,7 +826,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
     return undefined;
   }
 
-  /** In-place Base snapshot Builder CLI updater for binary CLIs (ADR-0054 #385). */
+  /** In-place Base snapshot Builder CLI updater for all five CLI agents (ADR-0054 #385, #386). */
   #inPlaceCliUpdater(): InPlaceCliUpdater {
     this.#inPlaceCliUpdates ??= inPlaceCliUpdater({
       kv: this.ctx.storage.kv,
@@ -843,7 +843,7 @@ export class EnvironmentDO extends DurableObject<EnvironmentEnv> {
         };
       },
       resolveRelease: (cli) =>
-        resolveBinaryCliRelease(cli, {
+        resolveCliRelease(cli, {
           fetch: (url, init) => fetch(url, init),
           githubToken: () => this.#readOnlyGitHubToken(),
           timeoutMs: () => this.#outsideRequestMs(),

@@ -38,6 +38,7 @@ import { ANTIGRAVITY_CLI_MANIFEST_BASE, parseAntigravityCliRelease } from "t3/sr
 
 import { effectiveCliPinVersionNow, effectiveCliVersionNow, environmentServices } from "../agents/bindings.ts";
 import type { InPlaceCliUpdater } from "./inPlaceCliUpdate.ts";
+import { parseClaudeAcpReleaseDocument } from "./npmRelease.ts";
 import { isUpdatableCli, UPDATABLE_CLIS, type UpdatableCli } from "./pins.ts";
 import { NO_UPDATE_TARGET, type Updates } from "./records.ts";
 
@@ -110,10 +111,12 @@ export const lookupLatestCliVersion = async (
       return parseAntigravityCliRelease(await response.json(), "linux", "x64")?.version ?? null;
     }
     const adapter = await npmDocument(fetchFn, `${registryName(CLIS.claude.package)}/latest`);
-    const range = (adapter?.dependencies as Record<string, unknown> | undefined)?.["@anthropic-ai/claude-agent-sdk"];
-    const sdk = typeof range === "string" ? /\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/.exec(range)?.[0] : undefined;
-    if (sdk === undefined) return null;
-    return stringField(await npmDocument(fetchFn, `@anthropic-ai%2Fclaude-agent-sdk/${sdk}`), "claudeCodeVersion");
+    const acp = parseClaudeAcpReleaseDocument(adapter);
+    if (acp === null) return null;
+    return stringField(
+      await npmDocument(fetchFn, `@anthropic-ai%2Fclaude-agent-sdk/${encodeURIComponent(acp.sdkVersion)}`),
+      "claudeCodeVersion",
+    );
   } catch {
     return null;
   }
@@ -135,10 +138,9 @@ const configuredInPlaceCliUpdates = (): InPlaceCliUpdater | undefined => {
 };
 
 /**
- * `cli`'s maintenance capabilities:
- * - Binary CLIs (`codex`, `opencode`, `antigravity`, ADR-0054 #385): enabled on every Stage that has a Container
- *   Builder (NOT gated on `T3FLARE_UPDATE_REPO`); only local/test environments without a Builder stay manual-only.
- * - npm CLIs (`pi`, `claude`): keep their existing `T3FLARE_UPDATE_REPO` gate until `#386`.
+ * `cli`'s maintenance capabilities (ADR-0054 #385, #386):
+ * Enabled for all five CLI agents on every Stage that has a Container Builder (NOT gated on `T3FLARE_UPDATE_REPO`);
+ * local/test environments without a Builder stay manual-only unless a legacy Update target is configured.
  */
 export const cliMaintenance = (
   provider: ProviderDriverKind,
@@ -146,7 +148,7 @@ export const cliMaintenance = (
   options: { readonly configured?: boolean; readonly fetch?: Fetch } = {},
 ): ProviderMaintenanceCapabilities =>
   (options.configured ??
-  (isBinaryUpdateCli(cli) ? configuredInPlaceCliUpdates() !== undefined : configuredUpdates() !== undefined))
+  (configuredInPlaceCliUpdates() !== undefined || (!isBinaryUpdateCli(cli) && configuredUpdates() !== undefined)))
     ? makeProviderMaintenanceCapabilities({
         provider,
         packageName: null,
@@ -388,9 +390,9 @@ export interface CommandAnswer {
 
 /**
  * `t3flare-cli-update <cli>`:
- * - For binary CLIs (`codex`, `opencode`, `antigravity`, ADR-0054 #385): runs in place via the Base snapshot Builder
- *   with fail-closed digest verification, compatibility gating, and staged atomic commit (zero DO restart).
- * - For npm CLIs (`pi`, `claude`, until `#386`): dispatches `cli-bump.yml` and follows the run.
+ * Runs in place via the Base snapshot Builder for all five CLI agents (`codex`, `opencode`, `antigravity`, `pi`,
+ * `claude`, ADR-0054 #385/#386) whenever a Builder is configured (zero GitHub Actions runs, zero Environment DO
+ * restarts). Falls back gracefully when no Builder is configured (legacy `cli-bump.yml` dispatch retirement is `#387`).
  */
 export const runCliUpdate = async (
   argv: ReadonlyArray<string>,
@@ -404,16 +406,14 @@ export const runCliUpdate = async (
   const cli = argv[0];
   if (!isUpdatableCli(cli) || argv.length !== 1)
     return { exitCode: 2, stdout: "", stderr: `usage: ${CLI_UPDATE_COMMAND} ${UPDATABLE_CLIS.join("|")}\n` };
+  const inPlace = "inPlace" in options ? options.inPlace : configuredInPlaceCliUpdates();
+  if (inPlace !== undefined) return inPlace.run(cli);
   if (isBinaryUpdateCli(cli)) {
-    const inPlace = "inPlace" in options ? options.inPlace : configuredInPlaceCliUpdates();
-    if (inPlace === undefined) {
-      return {
-        exitCode: 1,
-        stdout: "",
-        stderr: "This Environment has no Container Builder configured for in-place CLI updates.\n",
-      };
-    }
-    return inPlace.run(cli);
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: "This Environment has no Container Builder configured for in-place CLI updates.\n",
+    };
   }
   const updates = "updates" in options ? options.updates : configuredUpdates();
   if (updates === undefined) return { exitCode: 1, stdout: "", stderr: `${NO_UPDATE_TARGET}\n` };
